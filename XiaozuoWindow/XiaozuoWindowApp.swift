@@ -37,7 +37,7 @@ final class DesktopModel: ObservableObject {
         if let i = windows.firstIndex(where: { $0.kind == .chat }) {
             // Reserve top for the desktop avatar (outside the window) and
             // bottom blank space for the dock.
-            let topReserve: CGFloat = 228, dockReserve: CGFloat = 104
+            let topReserve: CGFloat = 228, dockReserve: CGFloat = 72
             let h = max(320, screen.height - topReserve - dockReserve)
             windows[i].size = CGSize(width: screen.width - 16, height: h)
             windows[i].offset = CGSize(width: 0,
@@ -216,9 +216,9 @@ struct DesktopView: View {
                 }.foregroundColor(.white.opacity(0.85))
             }
         }
-        .padding(.horizontal, 22).padding(.vertical, 10)
+        .padding(.horizontal, 22).padding(.vertical, 6)
         .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 24))
-        .padding(.bottom, 14)
+        .padding(.bottom, 2)
     }
 
     func taskButton(_ icon: String, _ label: String, _ kind: WinKind) -> some View {
