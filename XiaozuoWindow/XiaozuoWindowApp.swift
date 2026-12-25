@@ -138,61 +138,17 @@ final class PlayerUIView: UIView {
 struct IsolatedWebView: UIViewRepresentable {
     let url: URL
     let storeID: UUID?
-    // Chat pages only: lock the page viewport so the keyboard does NOT
-    // lift/scroll the composer itself. Double-lift (page visual viewport +
-    // our container offset) made a blank gap, then WebKit recomputed the
-    // keyboard overlap from the shifted frame and dropped the composer
-    // back — the visible rebound. With overlays-content the page layout
-    // and visual viewport stay put and WebKit skips its scroll adjustment;
-    // our synchronized container animation is the ONLY thing that lifts,
-    // sized so the composer lands right above the keyboard in one move.
-    var lockKeyboardViewport = false
-    // Belt and braces if the page ignores the viewport lock: pin the
-    // webview's own scroll offset to zero so WebKit's reveal-focused-input
-    // scroll cannot lift the composer a second time. Chat history scrolls
-    // in an inner div, not the window, so pinning costs nothing.
-    final class Coordinator: NSObject, UIScrollViewDelegate {
-        let lock: Bool
-        init(lock: Bool) { self.lock = lock }
-        func scrollViewDidScroll(_ sv: UIScrollView) {
-            if lock && sv.contentOffset != .zero {
-                sv.setContentOffset(.zero, animated: false)
-            }
-        }
-    }
-    func makeCoordinator() -> Coordinator { Coordinator(lock: lockKeyboardViewport) }
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
-        if lockKeyboardViewport {
-            let js = """
-            (function(){var K='interactive-widget=overlays-content';
-            function fix(){var m=document.querySelector('meta[name="viewport"]');
-            if(!m){if(!document.head)return;m=document.createElement('meta');
-            m.name='viewport';m.content='width=device-width, initial-scale=1, viewport-fit=cover, '+K;
-            document.head.appendChild(m);return;}
-            var c=m.getAttribute('content')||'';
-            if(c.indexOf('overlays-content')>=0)return;
-            if(/interactive-widget\\s*=/.test(c))c=c.replace(/interactive-widget\\s*=\\s*[^,]+/i,K);
-            else c=c.replace(/,?\\s*$/,'')+', '+K;
-            m.setAttribute('content',c);}
-            fix();document.addEventListener('DOMContentLoaded',fix);
-            try{new MutationObserver(fix).observe(document.documentElement,
-            {childList:true,subtree:true,attributes:true,attributeFilter:['content']});}catch(e){}})();
-            """
-            cfg.userContentController.addUserScript(
-                WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
-            cfg.userContentController.addUserScript(
-                WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
-        }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         // UIKit inset adjustment on top caused a second snap on dismissal.
+        // The page's own visual-viewport keyboard lift is left alone: the
+        // window geometry below keeps the webview's bottom edge invariant
+        // while the keyboard is up, so that lift amount never changes and
+        // there is nothing to rebound.
         wv.scrollView.contentInsetAdjustmentBehavior = .never
-        if lockKeyboardViewport {
-            wv.scrollView.bounces = false
-            wv.scrollView.delegate = context.coordinator
-        }
         wv.isOpaque = true
         wv.backgroundColor = .white
         wv.scrollView.backgroundColor = .white
@@ -320,27 +276,30 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Keyboard push-up: ONE transform for the whole desktop.
-// Avatar + windows + dock move as a single container via .offset only.
-// Nothing resizes during the animation (window/WebView frames stay frozen),
-// ignoresSafeArea(.keyboard) prevents a second safe-area layout pass, and
-// the animation uses the keyboard's own duration + curve from the system
-// notification, so the desktop rides up/down exactly with the keyboard.
-// Anti-jitter: duplicate notifications with the same target are ignored,
-// and there is no begin-frame snap (that reset was the 0.4.3 bounce).
-final class KeyboardShift: ObservableObject {
-    @Published var shift: CGFloat = 0
+// MARK: - Keyboard: silky push-up WITHOUT double-lift.
+// The page already lifts its composer above the keyboard by shrinking its
+// visual viewport by (keyboard overlap with the webview). Any whole-
+// container offset X is exactly cancelled by that mechanism once WebKit
+// recomputes the overlap from the shifted frame: transient blank gap of X,
+// then a hard rebound of X (0.4.5). Locking the viewport instead (0.4.6)
+// left the page lift in place on this WKWebView and stacked both lifts:
+// huge gap, avatar pushed off. So neither fight it nor lock it.
+//
+// Invariant-bottom trick: when the keyboard rises, the window's TOP edge
+// moves up by `lift` and the webview extends DOWNWARD by the same `lift`
+// (window frame height +lift, center -lift/2). The webview's bottom edge
+// therefore never moves on screen, keyboard overlap with the webview is
+// constant, the page's own lift is constant, and the composer rides the
+// keyboard exactly like in Safari: one move,贴着键盘, no gap, no rebound.
+// Visible chat height does not shrink (page height grows by lift; the
+// extra bottom strip sits behind the keyboard). Avatar shrinks to make
+// room for the rising window top. One animated state (overlap) drives
+// everything, using the keyboard's own duration + curve; duplicate
+// notifications are deduped. ignoresSafeArea(.keyboard) prevents a second
+// safe-area layout pass.
+final class KeyboardObserver: ObservableObject {
+    @Published var overlap: CGFloat = 0
     private var lastTarget: CGFloat = 0
-    // Physical distance from the chat window's bottom edge to the screen
-    // bottom, fed from DesktopView's real geometry (default ≈ dock reserve
-    // 72 + home-indicator safe area). The page viewport is locked
-    // (overlays-content), so this animation alone must lift the composer
-    // to just above the keyboard: shift = overlap - bottomGap - composer
-    // inset inside the page + desired gap above the keys. One move, lands
-    //贴着键盘, nothing left for the page to correct afterwards.
-    var bottomGap: CGFloat = 106
-    private let composerInset: CGFloat = 28  // composer bottom padding inside page (tunable)
-    private let desiredGap: CGFloat = 12     // composer-to-keyboard gap (tunable)
     init() {
         NotificationCenter.default.addObserver(
             self, selector: #selector(onKeyboardFrame(_:)),
@@ -349,17 +308,13 @@ final class KeyboardShift: ObservableObject {
     @objc private func onKeyboardFrame(_ note: Notification) {
         guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
         else { return }
-        let screenH = UIScreen.main.bounds.height
-        let overlap = max(0, screenH - end.origin.y)
-        let target = overlap > 0
-            ? -max(0, overlap - bottomGap - composerInset + desiredGap)
-            : 0
-        guard abs(target - lastTarget) > 0.5 else { return }  // dedupe: no re-animation, no bounce
+        let target = max(0, UIScreen.main.bounds.height - end.origin.y)
+        guard abs(target - lastTarget) > 0.5 else { return }
         lastTarget = target
         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
         // System keyboard curve (raw value 7) ≈ cubic-bezier(0.38, 0.7, 0.125, 1.0)
         withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
-            shift = target
+            overlap = target
         }
     }
 }
@@ -369,7 +324,13 @@ struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
-    @StateObject var kb = KeyboardShift()
+    @StateObject var kb = KeyboardObserver()
+
+    // 0...1 keyboard progress; lift caps at 90pt so the rising window top
+    // (default top reserve 228) stops right below the shrunken avatar.
+    var kbProgress: CGFloat { min(1, kb.overlap / 320) }
+    var kbLift: CGFloat { 90 * kbProgress }
+    var avatarSize: CGFloat { 168 - 72 * kbProgress }
 
     var body: some View {
         GeometryReader { geo in
@@ -379,9 +340,6 @@ struct DesktopView: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .ignoresSafeArea()
 
-                // Whole desktop (avatar + windows + dock) moves as ONE
-                // transform for the keyboard; sizes never change mid-animation.
-                Group {
                 // Native avatar lives on the desktop, outside any window, top center.
                 VStack(spacing: 8) {
                     ZStack {
@@ -390,7 +348,7 @@ struct DesktopView: View {
                         }
                         AvatarVideoView(player: avatar.player)
                     }
-                    .frame(width: 168, height: 168)
+                    .frame(width: avatarSize, height: avatarSize)
                     .clipShape(Circle())
                     .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 2))
                     .onTapGesture {
@@ -408,23 +366,18 @@ struct DesktopView: View {
                 // WKWebViews (and login sessions / loaded pages) survive;
                 // reopening is instant instead of a full reload.
                 ForEach(model.windows) { win in
-                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size)
+                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: kbLift)
                         .zIndex(win.z)
                         .opacity(win.open && !win.minimized ? 1 : 0)
                         .allowsHitTesting(win.open && !win.minimized)
                 }
 
                 VStack { Spacer(); taskbar }
-                }
-                .offset(y: kb.shift)
             }
-            .onAppear { model.layoutDefault(geo.size); updateKeyboardGap(geo) }
-            .onChange(of: model.windows.map {
-                "\($0.kind)\($0.offset.height)\($0.size.height)\($0.fullscreen)"
-            }) { _, _ in updateKeyboardGap(geo) }
+            .onAppear { model.layoutDefault(geo.size) }
         }
         // Safe area never resizes for the keyboard (no second layout pass);
-        // the single container offset above does all the moving.
+        // kbLift-derived geometry above does all the moving.
         .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
@@ -439,18 +392,6 @@ struct DesktopView: View {
         .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
     }
 
-
-    // Feed KeyboardShift the chat window's real bottom gap so its lift
-    // lands the composer right above the keyboard whatever the window
-    // geometry (default / dragged / resized / fullscreen).
-    func updateKeyboardGap(_ geo: GeometryProxy) {
-        guard let chat = model.windows.first(where: { $0.kind == .chat }) else { return }
-        let bottomInGeo = chat.fullscreen
-            ? geo.size.height - 83
-            : geo.size.height / 2 + chat.offset.height + chat.size.height / 2
-        kb.bottomGap = UIScreen.main.bounds.height
-            - (geo.safeAreaInsets.top + bottomInGeo)
-    }
 
     var taskbar: some View {
         HStack(spacing: 22) {
@@ -518,6 +459,7 @@ struct WindowView: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var avatar: AvatarPlayer
     let screen: CGSize
+    var kbLift: CGFloat = 0
     @State var dragTranslation = CGSize.zero
     @State var resizeTranslation = CGSize.zero
     @State var dragging = false
@@ -540,6 +482,12 @@ struct WindowView: View {
                       height: b.height + dragTranslation.height)
     }
 
+    // Keyboard geometry: top edge up by kbLift, frame height +kbLift,
+    // bottom edge invariant on screen (see KeyboardObserver). Content
+    // height never shrinks; the added strip hides behind the keyboard.
+    var dispSize: CGSize { CGSize(width: effSize.width, height: effSize.height + kbLift) }
+    var dispOffset: CGSize { CGSize(width: effOffset.width, height: effOffset.height - kbLift / 2) }
+
     var body: some View {
         VStack(spacing: 0) {
             titleBar
@@ -549,14 +497,14 @@ struct WindowView: View {
             }
             .equatable()
         }
-        .frame(width: effSize.width, height: effSize.height)
+        .frame(width: dispSize.width, height: dispSize.height)
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
         // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
         .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
         .overlay(alignment: .bottomTrailing) { resizeHandle }
-        .offset(effOffset)
+        .offset(dispOffset)
         // Sync local base when geometry changes externally (default layout etc.),
         // never while dragging, so position stays continuous.
         .onChange(of: win.offset) { _, new in if !dragging { baseOffset = new } }
@@ -636,8 +584,7 @@ struct ChatWebViews: View {
             ForEach(0..<3, id: \.self) { i in
                 if warmed.contains(i) {
                     IsolatedWebView(url: URL(string: "https://muse.ai")!,
-                                    storeID: accountStores[i],
-                                    lockKeyboardViewport: true)
+                                    storeID: accountStores[i])
                         .opacity(i == account ? 1 : 0)
                         .allowsHitTesting(i == account)
                 }
