@@ -10,7 +10,7 @@ struct XiaozuoWindowApp: App {
 }
 
 // MARK: - Window model
-enum WinKind: String, CaseIterable { case chat, video, browser }
+enum WinKind: String, CaseIterable { case chat, browser }
 
 struct WinState: Identifiable {
     let kind: WinKind
@@ -24,11 +24,10 @@ struct WinState: Identifiable {
 }
 
 final class DesktopModel: ObservableObject {
-    // Default: single chat window only (big avatar on top, chat below).
-    // Video/browser start closed; taskbar opens them as floating windows.
+    // Default: single chat window below the desktop-top avatar.
+    // Browser starts closed; dock opens it as a floating window.
     @Published var windows: [WinState] = [
-        WinState(kind: .chat,    offset: CGSize(width: 0, height: -35), size: CGSize(width: 360, height: 640), z: 3),
-        WinState(kind: .video,   open: false, offset: CGSize(width: 30, height: 190), size: CGSize(width: 300, height: 240), z: 2),
+        WinState(kind: .chat,    offset: CGSize(width: 0, height: 60), size: CGSize(width: 360, height: 520), z: 3),
         WinState(kind: .browser, open: false, offset: CGSize(width: -20, height: 60), size: CGSize(width: 320, height: 380), z: 1),
     ]
     private var laidOut = false
@@ -36,8 +35,13 @@ final class DesktopModel: ObservableObject {
         guard !laidOut, screen.width > 0 else { return }
         laidOut = true
         if let i = windows.firstIndex(where: { $0.kind == .chat }) {
-            windows[i].size = CGSize(width: screen.width - 16, height: screen.height - 125)
-            windows[i].offset = CGSize(width: 0, height: -35)
+            // Reserve top for the desktop avatar (outside the window) and
+            // bottom blank space for the dock.
+            let topReserve: CGFloat = 228, dockReserve: CGFloat = 104
+            let h = max(320, screen.height - topReserve - dockReserve)
+            windows[i].size = CGSize(width: screen.width - 16, height: h)
+            windows[i].offset = CGSize(width: 0,
+                height: topReserve + h / 2 - screen.height / 2)
         }
     }
     @Published var account = 0
@@ -156,8 +160,6 @@ struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @State var showUpdate = false
-    @State var bubbleBase = CGSize(width: 120, height: 260)
-    @State var bubbleDrag = CGSize.zero
 
     var body: some View {
         GeometryReader { geo in
@@ -167,32 +169,31 @@ struct DesktopView: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .ignoresSafeArea()
 
+                // Native avatar lives on the desktop, outside any window, top center.
+                VStack(spacing: 8) {
+                    ZStack {
+                        if let poster = avatar.poster {
+                            Image(uiImage: poster).resizable().scaledToFill()
+                        }
+                        AvatarVideoView(player: avatar.player)
+                    }
+                    .frame(width: 168, height: 168)
+                    .clipShape(Circle())
+                    .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 2))
+                    .onTapGesture {
+                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.focus(.chat) }
+                    }
+                    HStack(spacing: 8) {
+                        stateButton("待机", "idle"); stateButton("倾听", "listen"); stateButton("说话", "speak")
+                    }
+                    Spacer()
+                }
+                .padding(.top, 6)
+                .zIndex(0)
+
                 ForEach(model.windows.filter { $0.open && !$0.minimized }) { win in
                     WindowView(win: win, model: model, avatar: avatar, screen: geo.size)
                         .zIndex(win.z)
-                }
-
-                if let chat = model.windows.first(where: { $0.kind == .chat }), chat.open, chat.minimized {
-                    VStack(spacing: 6) {
-                        AvatarVideoView(player: avatar.player)
-                            .frame(width: 84, height: 84)
-                            .clipShape(Circle())
-                            .overlay(Circle().stroke(.white.opacity(0.7), lineWidth: 2))
-                        Text("点我展开").font(.caption2).foregroundColor(.white)
-                    }
-                    .offset(CGSize(width: bubbleBase.width + bubbleDrag.width,
-                                   height: bubbleBase.height + bubbleDrag.height))
-                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                        .onChanged { bubbleDrag = $0.translation }
-                        .onEnded { v in
-                            bubbleBase = CGSize(width: bubbleBase.width + v.translation.width,
-                                                height: bubbleBase.height + v.translation.height)
-                            bubbleDrag = .zero
-                            if abs(v.translation.width) < 6 && abs(v.translation.height) < 6 {
-                                withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.focus(.chat) }
-                            }
-                        })
-                    .zIndex(50)
                 }
 
                 VStack { Spacer(); taskbar }
@@ -201,18 +202,13 @@ struct DesktopView: View {
         }
         .alert("检查更新", isPresented: $showUpdate) {
             Button("知道了", role: .cancel) {}
-        } message: { Text("当前版本 0.3.0。头像自动同步最新官方头像；应用更新走新安装包覆盖安装，账号数据保留。") }
+        } message: { Text("当前版本 0.4.0。头像自动同步最新官方头像；应用更新走新安装包覆盖安装，账号数据保留。") }
     }
 
     var taskbar: some View {
         HStack(spacing: 22) {
             taskButton("message.fill", "聊天", .chat)
-            taskButton("play.rectangle.fill", "视频", .video)
             taskButton("globe", "浏览器", .browser)
-            VStack(spacing: 2) {
-                Image(systemName: "gauge.with.dots.needle.33percent").font(.system(size: 20))
-                Text("额度 --").font(.caption2)
-            }.foregroundColor(.white.opacity(0.85))
             Button { showUpdate = true } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "arrow.down.circle").font(.system(size: 20))
@@ -235,6 +231,14 @@ struct DesktopView: View {
             }.foregroundColor(.white)
         }
     }
+
+    func stateButton(_ label: String, _ state: String) -> some View {
+        Button(label) { model.avatarState = state; avatar.play(state) }
+            .font(.caption).padding(.horizontal, 12).padding(.vertical, 5)
+            .background(model.avatarState == state ? Color.accentColor : Color.white.opacity(0.22),
+                        in: Capsule())
+            .foregroundColor(.white)
+    }
 }
 
 // MARK: - Window content, isolated from drag updates via Equatable.
@@ -252,38 +256,12 @@ struct WindowContent: View, Equatable {
     var body: some View {
         switch kind {
         case .chat:
-            VStack(spacing: 0) {
-                ZStack(alignment: .bottom) {
-                    ZStack {
-                        if let poster = avatar.poster {
-                            Image(uiImage: poster).resizable().scaledToFill()
-                        }
-                        AvatarVideoView(player: avatar.player)
-                    }
-                    .frame(width: 170, height: 170)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 2))
-                    HStack(spacing: 8) {
-                        stateButton("待机", "idle"); stateButton("倾听", "listen"); stateButton("说话", "speak")
-                    }.padding(.bottom, -14)
-                }
-                .padding(.top, 10).padding(.bottom, 20)
-                IsolatedWebView(url: URL(string: "https://muse.ai")!,
-                                storeID: accountStores[account])
-                    .id(account)
-            }
-        case .video:
-            AvatarVideoView(player: avatar.player)
+            IsolatedWebView(url: URL(string: "https://muse.ai")!,
+                            storeID: accountStores[account])
+                .id(account)
         case .browser:
             IsolatedWebView(url: URL(string: "https://www.baidu.com")!, storeID: nil)
         }
-    }
-    func stateButton(_ label: String, _ state: String) -> some View {
-        Button(label) { onState(state) }
-            .font(.caption).padding(.horizontal, 10).padding(.vertical, 4)
-            .background(avatarState == state ? Color.accentColor : Color(.tertiarySystemBackground),
-                        in: Capsule())
-            .foregroundColor(avatarState == state ? .white : .primary)
     }
 }
 
@@ -302,7 +280,7 @@ struct WindowView: View {
     @State var baseOffset: CGSize? = nil
     @State var baseSize: CGSize? = nil
 
-    var title: String { win.kind == .chat ? "小左 · 聊天" : win.kind == .video ? "视频" : "浏览器" }
+    var title: String { win.kind == .chat ? "小左 · 聊天" : "浏览器" }
     var effSize: CGSize {
         if win.fullscreen { return CGSize(width: screen.width - 8, height: screen.height - 110) }
         let b = baseSize ?? win.size
@@ -347,7 +325,6 @@ struct WindowView: View {
                 Picker("", selection: $model.account) {
                     Text("号1").tag(0); Text("号2").tag(1); Text("号3").tag(2)
                 }.pickerStyle(.segmented).frame(width: 150)
-                Text("额度 --").font(.caption2).foregroundColor(.secondary)
             }
             Spacer()
             Button { withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.setFlag(win.kind, minimized: true) } } label: {
