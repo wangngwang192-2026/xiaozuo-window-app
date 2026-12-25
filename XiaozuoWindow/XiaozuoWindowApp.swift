@@ -273,49 +273,11 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Keyboard tracking.
-// The liked "page pushed up smoothly" feel used to come from the root
-// GeometryReader shrinking with the keyboard safe area (desktop center
-// moves up by half the keyboard overlap). But at the very end of dismissal
-// the safe area switches from keyboard height back to the home-indicator
-// inset in a separate layout pass, so the page paused then snapped home.
-// Fix: keep desktop geometry fixed and drive the same upward shift manually,
-// animated with the system's own keyboard duration/curve from
-// keyboardWillChangeFrame, so it lands continuously with no second snap.
-final class KeyboardObserver: ObservableObject {
-    @Published var overlap: CGFloat = 0   // keyboard height overlapping screen bottom
-    private var token: NSObjectProtocol?
-    init() {
-        token = NotificationCenter.default.addObserver(
-            forName: UIResponder.keyboardWillChangeFrameNotification,
-            object: nil, queue: .main) { [weak self] note in
-            guard let self,
-                  let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-            else { return }
-            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
-            let screenH = UIScreen.main.bounds.height
-            let newOverlap = max(0, screenH - end.minY)
-            // Align the starting frame with the keyboard's begin frame so
-            // the first animated frame does not jump (top hitch on show).
-            if let begin = (note.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue)?.cgRectValue {
-                var tx = Transaction(); tx.disablesAnimations = true
-                withTransaction(tx) { self.overlap = max(0, screenH - begin.minY) }
-            }
-            // Keyboard curve (raw 7) approximated by its cubic bezier.
-            withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
-                self.overlap = newOverlap
-            }
-        }
-    }
-    deinit { if let token { NotificationCenter.default.removeObserver(token) } }
-}
-
 // MARK: - Desktop
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
-    @StateObject var keyboard = KeyboardObserver()
 
     var body: some View {
         GeometryReader { geo in
@@ -346,7 +308,6 @@ struct DesktopView: View {
                 }
                 .padding(.top, 6)
                 .zIndex(0)
-                .offset(y: -avatarShift(geo))
 
                 // Windows stay mounted even when closed/minimized so their
                 // WKWebViews (and login sessions / loaded pages) survive;
@@ -356,19 +317,18 @@ struct DesktopView: View {
                         .zIndex(win.z)
                         .opacity(win.open && !win.minimized ? 1 : 0)
                         .allowsHitTesting(win.open && !win.minimized)
-                        .offset(y: -kbShift(geo))
                 }
 
-                // Dock rides fully above the keyboard, as it did when the
-                // safe area shrank; avatar/windows shift by half (below).
+                // Dock stays put; the keyboard may cover it. No keyboard
+                // offsets anywhere: our shift animation fought the web
+                // page's own visual-viewport keyboard adjustment and the
+                // page kept bouncing while typing.
                 VStack { Spacer(); taskbar }
-                    .offset(y: -max(0, keyboard.overlap - geo.safeAreaInsets.bottom))
             }
             .onAppear { model.layoutDefault(geo.size) }
         }
-        // Geometry stays fixed while the keyboard slides (no safe-area
-        // relayout, no end-of-dismiss snap); the push-up feel is reproduced
-        // by kbShift offsets animated in sync with the keyboard itself.
+        // Desktop geometry never moves for the keyboard; muse.ai lifts
+        // its own input above the keyboard via visual viewport.
         .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
@@ -383,17 +343,6 @@ struct DesktopView: View {
         .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
     }
 
-    // Half the keyboard overlap beyond the home-indicator inset: exactly
-    // how far the desktop center used to move when the safe area shrank.
-    func kbShift(_ geo: GeometryProxy) -> CGFloat {
-        // Reduced + capped: full half-overlap pushed the avatar behind
-        // the Dynamic Island. The web page's visual viewport already
-        // lifts its input above the keyboard, so the window needs less.
-        min(88, max(0, keyboard.overlap - geo.safeAreaInsets.bottom) * 0.30)
-    }
-    func avatarShift(_ geo: GeometryProxy) -> CGFloat {
-        min(34, max(0, keyboard.overlap - geo.safeAreaInsets.bottom) * 0.12)
-    }
 
     var taskbar: some View {
         HStack(spacing: 22) {
