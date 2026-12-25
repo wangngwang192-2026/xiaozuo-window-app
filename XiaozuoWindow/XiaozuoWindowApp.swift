@@ -24,17 +24,30 @@ struct WinState: Identifiable {
 }
 
 final class DesktopModel: ObservableObject {
+    // Default: single chat window only (big avatar on top, chat below).
+    // Video/browser start closed; taskbar opens them as floating windows.
     @Published var windows: [WinState] = [
-        WinState(kind: .chat,    offset: CGSize(width: 0, height: -120), size: CGSize(width: 340, height: 520), z: 3),
-        WinState(kind: .video,   offset: CGSize(width: 30, height: 190), size: CGSize(width: 300, height: 240), z: 2),
-        WinState(kind: .browser, offset: CGSize(width: -20, height: 60), size: CGSize(width: 320, height: 380), z: 1),
+        WinState(kind: .chat,    offset: CGSize(width: 0, height: -35), size: CGSize(width: 360, height: 640), z: 3),
+        WinState(kind: .video,   open: false, offset: CGSize(width: 30, height: 190), size: CGSize(width: 300, height: 240), z: 2),
+        WinState(kind: .browser, open: false, offset: CGSize(width: -20, height: 60), size: CGSize(width: 320, height: 380), z: 1),
     ]
+    private var laidOut = false
+    func layoutDefault(_ screen: CGSize) {
+        guard !laidOut, screen.width > 0 else { return }
+        laidOut = true
+        if let i = windows.firstIndex(where: { $0.kind == .chat }) {
+            windows[i].size = CGSize(width: screen.width - 16, height: screen.height - 125)
+            windows[i].offset = CGSize(width: 0, height: -35)
+        }
+    }
     @Published var account = 0
     @Published var avatarState = "idle"
     private var zTop = 3.0
     func focus(_ k: WinKind) {
+        guard let i = windows.firstIndex(where: { $0.kind == k }) else { return }
+        if windows[i].open && !windows[i].minimized && windows[i].z == zTop { return }
         zTop += 1
-        if let i = windows.firstIndex(where: { $0.kind == k }) { windows[i].z = zTop; windows[i].open = true; windows[i].minimized = false }
+        windows[i].z = zTop; windows[i].open = true; windows[i].minimized = false
     }
     func commit(_ k: WinKind, offset: CGSize? = nil, size: CGSize? = nil) {
         guard let i = windows.firstIndex(where: { $0.kind == k }) else { return }
@@ -67,6 +80,8 @@ final class AvatarPlayer: ObservableObject {
     init() {
         player.isMuted = true
         if let img = UIImage(contentsOfFile: dir.appendingPathComponent("current.jpg").path) { poster = img }
+        else if let url = Bundle.main.url(forResource: "avatar-poster", withExtension: "jpg"),
+                let img = UIImage(contentsOfFile: url.path) { poster = img }
         play("idle")
         Task { await syncLoop() }
     }
@@ -167,7 +182,7 @@ struct DesktopView: View {
                     }
                     .offset(CGSize(width: bubbleBase.width + bubbleDrag.width,
                                    height: bubbleBase.height + bubbleDrag.height))
-                    .gesture(DragGesture(minimumDistance: 0)
+                    .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
                         .onChanged { bubbleDrag = $0.translation }
                         .onEnded { v in
                             bubbleBase = CGSize(width: bubbleBase.width + v.translation.width,
@@ -182,10 +197,11 @@ struct DesktopView: View {
 
                 VStack { Spacer(); taskbar }
             }
+            .onAppear { model.layoutDefault(geo.size) }
         }
         .alert("检查更新", isPresented: $showUpdate) {
             Button("知道了", role: .cancel) {}
-        } message: { Text("当前版本 0.2.0。头像自动同步最新官方头像；应用更新走新安装包覆盖安装，账号数据保留。") }
+        } message: { Text("当前版本 0.3.0。头像自动同步最新官方头像；应用更新走新安装包覆盖安装，账号数据保留。") }
     }
 
     var taskbar: some View {
@@ -244,7 +260,7 @@ struct WindowContent: View, Equatable {
                         }
                         AvatarVideoView(player: avatar.player)
                     }
-                    .frame(width: 150, height: 150)
+                    .frame(width: 170, height: 170)
                     .clipShape(Circle())
                     .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 2))
                     HStack(spacing: 8) {
@@ -281,17 +297,23 @@ struct WindowView: View {
     @State var dragTranslation = CGSize.zero
     @State var resizeTranslation = CGSize.zero
     @State var dragging = false
+    // Local base geometry: effective frame derives from these, NOT win.offset/size,
+    // so the model write on gesture-end can never double-apply the translation.
+    @State var baseOffset: CGSize? = nil
+    @State var baseSize: CGSize? = nil
 
     var title: String { win.kind == .chat ? "小左 · 聊天" : win.kind == .video ? "视频" : "浏览器" }
     var effSize: CGSize {
         if win.fullscreen { return CGSize(width: screen.width - 8, height: screen.height - 110) }
-        return CGSize(width: max(220, win.size.width + resizeTranslation.width),
-                      height: max(200, win.size.height + resizeTranslation.height))
+        let b = baseSize ?? win.size
+        return CGSize(width: max(220, b.width + resizeTranslation.width),
+                      height: max(200, b.height + resizeTranslation.height))
     }
     var effOffset: CGSize {
         if win.fullscreen { return CGSize(width: 0, height: -28) }
-        return CGSize(width: win.offset.width + dragTranslation.width,
-                      height: win.offset.height + dragTranslation.height)
+        let b = baseOffset ?? win.offset
+        return CGSize(width: b.width + dragTranslation.width,
+                      height: b.height + dragTranslation.height)
     }
 
     var body: some View {
@@ -308,10 +330,14 @@ struct WindowView: View {
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
         // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
-        .shadow(color: .black.opacity(0.25), radius: dragging ? 0 : 6, x: 0, y: 3)
+        .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
         .overlay(alignment: .bottomTrailing) { resizeHandle }
         .offset(effOffset)
-        .onTapGesture { model.focus(win.kind) }
+        // Sync local base when geometry changes externally (default layout etc.),
+        // never while dragging, so position stays continuous.
+        .onChange(of: win.offset) { _, new in if !dragging { baseOffset = new } }
+        .onChange(of: win.size) { _, new in if resizeTranslation == .zero { baseSize = new } }
+        .simultaneousGesture(TapGesture().onEnded { model.focus(win.kind) })
     }
 
     var titleBar: some View {
@@ -338,16 +364,19 @@ struct WindowView: View {
         .padding(.horizontal, 12).frame(height: 42)
         .background(Color(.secondarySystemBackground))
         .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 1)
+        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
             .onChanged { v in
-                if !dragging { dragging = true; model.focus(win.kind) }
+                if !dragging { dragging = true; if baseOffset == nil { baseOffset = win.offset }; model.focus(win.kind) }
                 dragTranslation = v.translation   // local transform only, no model write, no layout
             }
             .onEnded { v in
-                model.commit(win.kind, offset: CGSize(width: win.offset.width + v.translation.width,
-                                                      height: win.offset.height + v.translation.height))
-                dragTranslation = .zero
+                let b = baseOffset ?? win.offset
+                let final = CGSize(width: b.width + v.translation.width,
+                                   height: b.height + v.translation.height)
+                baseOffset = final          // fold into local base first...
+                dragTranslation = .zero     // ...then clear translation (same position, no jump)
                 dragging = false
+                model.commit(win.kind, offset: final)
             })
     }
 
@@ -356,12 +385,18 @@ struct WindowView: View {
             .font(.system(size: 12)).foregroundColor(.secondary)
             .frame(width: 34, height: 34)
             .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 1)
-                .onChanged { v in resizeTranslation = v.translation }
+            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
+                .onChanged { v in
+                    if baseSize == nil { baseSize = win.size }
+                    resizeTranslation = v.translation
+                }
                 .onEnded { v in
-                    model.commit(win.kind, size: CGSize(width: max(220, win.size.width + v.translation.width),
-                                                        height: max(200, win.size.height + v.translation.height)))
+                    let b = baseSize ?? win.size
+                    let final = CGSize(width: max(220, b.width + v.translation.width),
+                                       height: max(200, b.height + v.translation.height))
+                    baseSize = final
                     resizeTranslation = .zero
+                    model.commit(win.kind, size: final)
                 })
     }
 }
