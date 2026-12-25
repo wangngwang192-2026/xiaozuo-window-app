@@ -90,6 +90,9 @@ final class AvatarPlayer: ObservableObject {
     let player = AVQueuePlayer()
     @Published var poster: UIImage? = nil
     @Published var hasVideo = false
+    @Published var videoReady = false
+    private var statusObs: NSKeyValueObservation?
+    private var rateObs: NSKeyValueObservation?
     private var looper: AVPlayerLooper?
     private var currentState = "idle"
     private var account = 0
@@ -110,6 +113,16 @@ final class AvatarPlayer: ObservableObject {
 
     init() {
         player.isMuted = true
+        player.automaticallyWaitsToMinimizeStalling = false
+        try? AVAudioSession.sharedInstance().setCategory(.ambient, options: [.mixWithOthers])
+        // Watchdog: a looper that silently stalls/pauses (route change,
+        // backgrounding, bad item) must not leave a frozen/black circle.
+        Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+                if hasVideo, player.rate == 0 { player.play() }
+            }
+        }
         showCached(account)
         ChatWebRegistry.shared.onPageLoaded = { [weak self] a in
             guard let self, a == self.account else { return }
@@ -148,14 +161,29 @@ final class AvatarPlayer: ObservableObject {
         // the looper still holds the old item.
         guard force || playingURL != url else { player.play(); return }
         playingURL = url
-        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        videoReady = false
+        let item = AVPlayerItem(url: url)
+        // Only reveal the video layer once the item is actually ready;
+        // before that the poster shows (a not-ready/failed item rendered
+        // as a black circle over the poster). On failure drop the video
+        // and keep the poster instead of a black/frozen avatar.
+        statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
+            Task { @MainActor in
+                guard let self, self.playingURL == url else { return }
+                if it.status == .readyToPlay { self.videoReady = true; self.player.play() }
+                else if it.status == .failed { self.stopVideo() }
+            }
+        }
+        looper = AVPlayerLooper(player: player, templateItem: item)
         hasVideo = true
         player.play()
     }
     private func stopVideo() {
         playingURL = nil
         looper = nil
+        statusObs = nil
         hasVideo = false
+        videoReady = false
         player.pause()
         player.removeAllItems()
     }
@@ -286,7 +314,13 @@ final class AvatarPlayer: ObservableObject {
         if (!candidates.includes(el)) candidates.push(el);
       }
     }
-    candidates.sort((a, b) => (b.tagName === 'VIDEO') - (a.tagName === 'VIDEO'));
+    const score = (el) => {
+      const r = el.getBoundingClientRect();
+      const area = Math.min(r.width, 200) * Math.min(r.height, 200);
+      const aspect = r.width && r.height ? Math.min(r.width, r.height) / Math.max(r.width, r.height) : 0;
+      return (el.tagName === 'VIDEO' ? 100000 : 0) + area * (0.5 + aspect);
+    };
+    candidates.sort((a, b) => score(b) - score(a));
     const drawFrame = (el) => {
       try {
         const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
@@ -322,7 +356,7 @@ final class AvatarPlayer: ObservableObject {
 
 struct AvatarVideoView: UIViewRepresentable {
     let player: AVPlayer
-    func makeUIView(context: Context) -> PlayerUIView { let v = PlayerUIView(); v.playerLayer.player = player; v.playerLayer.videoGravity = .resizeAspectFill; return v }
+    func makeUIView(context: Context) -> PlayerUIView { let v = PlayerUIView(); v.backgroundColor = .clear; v.isOpaque = false; v.playerLayer.player = player; v.playerLayer.videoGravity = .resizeAspectFill; v.playerLayer.backgroundColor = UIColor.clear.cgColor; return v }
     func updateUIView(_ v: PlayerUIView, context: Context) {}
 }
 final class PlayerUIView: UIView {
@@ -348,6 +382,10 @@ struct IsolatedWebView: UIViewRepresentable {
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
+        if accountIndex != nil {
+            let js = "var m=document.querySelector('meta[name=viewport]');if(m&&!m.content.includes('interactive-widget')){m.content=m.content+',interactive-widget=resizes-content';}"
+            cfg.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
         if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
@@ -533,6 +571,7 @@ final class KeyboardObserver: ObservableObject {
     // visible slide-down (0.4.8 owner report). Animating normalized
     // progress makes dismiss the exact mirror of opening.
     @Published var progress: CGFloat = 0
+    @Published var height: CGFloat = 320
     private var lastTarget: CGFloat = 0
     private var kbHeight: CGFloat = 320
     init() {
@@ -557,7 +596,7 @@ final class KeyboardObserver: ObservableObject {
     private func apply(target: CGFloat, note: Notification) {
         guard abs(target - lastTarget) > 0.5 else { return }
         lastTarget = target
-        if target > 1 { kbHeight = target }
+        if target > 1 { kbHeight = target; height = target }
         var duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
         if duration <= 0 { duration = 0.25 }
         // System keyboard curve (raw value 7) ≈ cubic-bezier(0.38, 0.7, 0.125, 1.0)
@@ -595,7 +634,7 @@ struct DesktopView: View {
                         if let poster = avatar.poster {
                             Image(uiImage: poster).resizable().scaledToFill()
                         }
-                        if avatar.hasVideo {
+                        if avatar.hasVideo && avatar.videoReady {
                             AvatarVideoView(player: avatar.player)
                         }
                     }
@@ -620,7 +659,7 @@ struct DesktopView: View {
                 // WKWebViews (and login sessions / loaded pages) survive;
                 // reopening is instant instead of a full reload.
                 ForEach(model.windows) { win in
-                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: kbLift)
+                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: kbLift, kbHeight: kb.height, kbProgress: kbProgress)
                         .zIndex(win.z)
                         .opacity(win.open && !win.minimized ? 1 : 0)
                         .allowsHitTesting(win.open && !win.minimized)
@@ -715,6 +754,22 @@ struct WindowView: View {
     @ObservedObject var avatar: AvatarPlayer
     let screen: CGSize
     var kbLift: CGFloat = 0
+    var kbHeight: CGFloat = 320
+    var kbProgress: CGFloat = 0
+    // Bottom-align: rigid lift alone (0.5.0) left the window's bottom
+    // edge below the keyboard top; the page composer glued to the
+    // visual-viewport bottom, so the strip between composer and
+    // keyboard showed as a black gap, then snapped. Now the frame
+    // bottom lands exactly on the keyboard top every animation frame:
+    // top rises kbLift, height absorbs the remaining overlap. No gap,
+    // no snap, dismiss mirrors.
+    var kbShrink: CGFloat {
+        guard kbProgress > 0, win.kind == .chat else { return 0 }
+        let bottom0 = screen.height / 2 + effOffset.height + effSize.height / 2
+        let kbTop = screen.height - kbHeight * kbProgress
+        return max(0, bottom0 - kbTop - kbLift)
+    }
+    var frameHeight: CGFloat { max(200, effSize.height - kbShrink) }
     @State var dragTranslation = CGSize.zero
     @State var resizeTranslation = CGSize.zero
     @State var dragging = false
@@ -751,17 +806,17 @@ struct WindowView: View {
                 model.avatarState = state; avatar.play(state)
             }
             .equatable()
-            .frame(width: effSize.width, height: max(120, effSize.height - 42))
+            .frame(width: effSize.width, height: max(120, frameHeight - 42))
             .clipped()
         }
-        .frame(width: effSize.width, height: effSize.height)
+        .frame(width: effSize.width, height: frameHeight)
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
         // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
         .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
         .overlay(alignment: .bottomTrailing) { resizeHandle }
-        .padding(.bottom, kbLift * 2)
+        .padding(.bottom, (kbLift + kbShrink / 2) * 2)
         .offset(effOffset)
         // Sync local base when geometry changes externally (default layout etc.),
         // never while dragging, so position stays continuous.

@@ -28,5 +28,23 @@ workflows:
           cp -R build/Build/Products/Release-iphoneos/XiaozuoWindow.app Payload/
           zip -qry XiaozuoWindow-unsigned.ipa Payload
           ls -lh XiaozuoWindow-unsigned.ipa
+      - name: Simulator screenshots (self-check, never blocks IPA)
+        script: |
+          set +e
+          mkdir -p screenshots
+          SIM=$(xcrun simctl list devices available | grep -E "iPhone 1[567]" | head -1 | sed -E 's/.*\(([0-9A-F-]{36})\).*/\1/')
+          echo "simulator: $SIM"
+          xcodebuild test \
+            -project XiaozuoWindow.xcodeproj \
+            -scheme XiaozuoWindow \
+            -destination "platform=iOS Simulator,id=$SIM" \
+            -resultBundlePath screenshots/TestResults.xcresult \
+            CODE_SIGNING_ALLOWED=NO || true
+          xcrun xcresulttool export attachments \
+            --path screenshots/TestResults.xcresult \
+            --output-path screenshots/exported || true
+          find screenshots -name "*.png" | head -20
+          exit 0
     artifacts:
       - XiaozuoWindow-unsigned.ipa
+      - screenshots/**/*.png
