@@ -168,14 +168,23 @@ final class AvatarPlayer: ObservableObject {
         // before that the poster shows (a not-ready/failed item rendered
         // as a black circle over the poster). On failure drop the video
         // and keep the poster instead of a black/frozen avatar.
-        statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
+        looper?.disableLooping()
+        player.removeAllItems()
+        looper = AVPlayerLooper(player: player, templateItem: item)
+        statusObs = player.observe(\.currentItem?.status, options: [.initial, .new]) { [weak self] _, _ in
             Task { @MainActor in
-                guard let self, self.playingURL == url else { return }
-                if it.status == .readyToPlay { self.videoReady = true; self.diag += " | 播放中"; self.player.play() }
-                else if it.status == .failed { self.diag = "视频播放失败"; self.stopVideo() }
+                guard let self, self.playingURL == url,
+                      let it = self.player.currentItem else { return }
+                if it.status == .readyToPlay {
+                    if !self.videoReady { self.diag += " | 播放中" }
+                    self.videoReady = true
+                    self.player.play()
+                } else if it.status == .failed {
+                    self.diag = "视频播放失败"
+                    self.stopVideo()
+                }
             }
         }
-        looper = AVPlayerLooper(player: player, templateItem: item)
         hasVideo = true
         player.play()
     }
