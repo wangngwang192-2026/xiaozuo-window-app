@@ -273,11 +273,49 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
+// MARK: - Keyboard push-up: ONE transform for the whole desktop.
+// Avatar + windows + dock move as a single container via .offset only.
+// Nothing resizes during the animation (window/WebView frames stay frozen),
+// ignoresSafeArea(.keyboard) prevents a second safe-area layout pass, and
+// the animation uses the keyboard's own duration + curve from the system
+// notification, so the desktop rides up/down exactly with the keyboard.
+// Anti-jitter: duplicate notifications with the same target are ignored,
+// and there is no begin-frame snap (that reset was the 0.4.3 bounce).
+final class KeyboardShift: ObservableObject {
+    @Published var shift: CGFloat = 0
+    private var lastTarget: CGFloat = 0
+    // Tunable: fraction of keyboard overlap to push, capped so the avatar
+    // stays clear of the Dynamic Island. Web page also lifts its own input
+    // via visual viewport, so a modest push is enough for the silky feel.
+    private let ratio: CGFloat = 0.22
+    private let cap: CGFloat = 72
+    init() {
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(onKeyboardFrame(_:)),
+            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+    }
+    @objc private func onKeyboardFrame(_ note: Notification) {
+        guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+        else { return }
+        let screenH = UIScreen.main.bounds.height
+        let overlap = max(0, screenH - end.origin.y)
+        let target = -min(overlap * ratio, cap)
+        guard abs(target - lastTarget) > 0.5 else { return }  // dedupe: no re-animation, no bounce
+        lastTarget = target
+        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        // System keyboard curve (raw value 7) ≈ cubic-bezier(0.38, 0.7, 0.125, 1.0)
+        withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
+            shift = target
+        }
+    }
+}
+
 // MARK: - Desktop
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
+    @StateObject var kb = KeyboardShift()
 
     var body: some View {
         GeometryReader { geo in
@@ -287,6 +325,9 @@ struct DesktopView: View {
                                startPoint: .topLeading, endPoint: .bottomTrailing)
                     .ignoresSafeArea()
 
+                // Whole desktop (avatar + windows + dock) moves as ONE
+                // transform for the keyboard; sizes never change mid-animation.
+                Group {
                 // Native avatar lives on the desktop, outside any window, top center.
                 VStack(spacing: 8) {
                     ZStack {
@@ -319,16 +360,14 @@ struct DesktopView: View {
                         .allowsHitTesting(win.open && !win.minimized)
                 }
 
-                // Dock stays put; the keyboard may cover it. No keyboard
-                // offsets anywhere: our shift animation fought the web
-                // page's own visual-viewport keyboard adjustment and the
-                // page kept bouncing while typing.
                 VStack { Spacer(); taskbar }
+                }
+                .offset(y: kb.shift)
             }
             .onAppear { model.layoutDefault(geo.size) }
         }
-        // Desktop geometry never moves for the keyboard; muse.ai lifts
-        // its own input above the keyboard via visual viewport.
+        // Safe area never resizes for the keyboard (no second layout pass);
+        // the single container offset above does all the moving.
         .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
