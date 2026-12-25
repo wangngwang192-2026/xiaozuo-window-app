@@ -143,6 +143,9 @@ struct IsolatedWebView: UIViewRepresentable {
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
         let wv = WKWebView(frame: .zero, configuration: cfg)
+        // Page handles the keyboard via visual viewport; UIKit inset
+        // adjustment on top caused a second snap when dismissal finished.
+        wv.scrollView.contentInsetAdjustmentBehavior = .never
         wv.load(URLRequest(url: url))
         return wv
     }
@@ -267,11 +270,43 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
+// MARK: - Keyboard tracking.
+// The liked "page pushed up smoothly" feel used to come from the root
+// GeometryReader shrinking with the keyboard safe area (desktop center
+// moves up by half the keyboard overlap). But at the very end of dismissal
+// the safe area switches from keyboard height back to the home-indicator
+// inset in a separate layout pass, so the page paused then snapped home.
+// Fix: keep desktop geometry fixed and drive the same upward shift manually,
+// animated with the system's own keyboard duration/curve from
+// keyboardWillChangeFrame, so it lands continuously with no second snap.
+final class KeyboardObserver: ObservableObject {
+    @Published var overlap: CGFloat = 0   // keyboard height overlapping screen bottom
+    private var token: NSObjectProtocol?
+    init() {
+        token = NotificationCenter.default.addObserver(
+            forName: UIResponder.keyboardWillChangeFrameNotification,
+            object: nil, queue: .main) { [weak self] note in
+            guard let self,
+                  let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
+            else { return }
+            let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+            let screenH = UIScreen.main.bounds.height
+            let newOverlap = max(0, screenH - end.minY)
+            // Keyboard curve (raw 7) approximated by its cubic bezier.
+            withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
+                self.overlap = newOverlap
+            }
+        }
+    }
+    deinit { if let token { NotificationCenter.default.removeObserver(token) } }
+}
+
 // MARK: - Desktop
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
+    @StateObject var keyboard = KeyboardObserver()
 
     var body: some View {
         GeometryReader { geo in
@@ -302,16 +337,30 @@ struct DesktopView: View {
                 }
                 .padding(.top, 6)
                 .zIndex(0)
+                .offset(y: -kbShift(geo))
 
-                ForEach(model.windows.filter { $0.open && !$0.minimized }) { win in
+                // Windows stay mounted even when closed/minimized so their
+                // WKWebViews (and login sessions / loaded pages) survive;
+                // reopening is instant instead of a full reload.
+                ForEach(model.windows) { win in
                     WindowView(win: win, model: model, avatar: avatar, screen: geo.size)
                         .zIndex(win.z)
+                        .opacity(win.open && !win.minimized ? 1 : 0)
+                        .allowsHitTesting(win.open && !win.minimized)
+                        .offset(y: -kbShift(geo))
                 }
 
+                // Dock rides fully above the keyboard, as it did when the
+                // safe area shrank; avatar/windows shift by half (below).
                 VStack { Spacer(); taskbar }
+                    .offset(y: -max(0, keyboard.overlap - geo.safeAreaInsets.bottom))
             }
             .onAppear { model.layoutDefault(geo.size) }
         }
+        // Geometry stays fixed while the keyboard slides (no safe-area
+        // relayout, no end-of-dismiss snap); the push-up feel is reproduced
+        // by kbShift offsets animated in sync with the keyboard itself.
+        .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
             set: { if !$0 { updater.status = nil; if updater.progress == nil && updater.shareItem == nil { updater.busy = false } } })) {
@@ -323,6 +372,12 @@ struct DesktopView: View {
             }
         } message: { Text(updater.status ?? "") }
         .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
+    }
+
+    // Half the keyboard overlap beyond the home-indicator inset: exactly
+    // how far the desktop center used to move when the safe area shrank.
+    func kbShift(_ geo: GeometryProxy) -> CGFloat {
+        max(0, keyboard.overlap - geo.safeAreaInsets.bottom) / 2
     }
 
     var taskbar: some View {
@@ -377,9 +432,7 @@ struct WindowContent: View, Equatable {
     var body: some View {
         switch kind {
         case .chat:
-            IsolatedWebView(url: URL(string: "https://muse.ai")!,
-                            storeID: accountStores[account])
-                .id(account)
+            ChatWebViews(account: account)
         case .browser:
             IsolatedWebView(url: URL(string: "https://www.baidu.com")!, storeID: nil)
         }
@@ -496,5 +549,33 @@ struct WindowView: View {
                     resizeTranslation = .zero
                     model.commit(win.kind, size: final)
                 })
+    }
+}
+
+// MARK: - Three resident chat webviews (one isolated store per account).
+// Switching accounts only toggles visibility: no teardown, no reload,
+// switching back is instant. 号1 loads immediately; 号2/号3 prewarm a few
+// seconds later so first paint isn't competing for bandwidth/CPU.
+struct ChatWebViews: View {
+    let account: Int
+    @State private var warmed: Set<Int> = [0]
+    var body: some View {
+        ZStack {
+            ForEach(0..<3, id: \.self) { i in
+                if warmed.contains(i) {
+                    IsolatedWebView(url: URL(string: "https://muse.ai")!,
+                                    storeID: accountStores[i])
+                        .opacity(i == account ? 1 : 0)
+                        .allowsHitTesting(i == account)
+                }
+            }
+        }
+        .onAppear {
+            // Staggered background prewarm of the other two accounts.
+            for (delay, i) in [(3.0, 1), (6.0, 2)] where !warmed.contains(i) {
+                DispatchQueue.main.asyncAfter(deadline: .now() + delay) { warmed.insert(i) }
+            }
+        }
+        .onChange(of: account) { _, new in warmed.insert(new) }
     }
 }
