@@ -66,62 +66,258 @@ final class DesktopModel: ObservableObject {
     }
 }
 
-// MARK: - Avatar: remote-synced official avatar, single decoder, src switch only
-// Source of truth lives in the GitHub repo avatar/ folder; updating those files
-// syncs every installed app on next launch / within 60s. Bundled clips are fallback.
+// MARK: - Avatar: realtime sync from the logged-in muse.ai account.
+// The chat WKWebView itself is probed (selectors borrowed from the
+// experimental build's WebSession) for the current account's avatar
+// image / animated-video direct link. Video is downloaded with that
+// account's cookies into a per-account local cache and looped with
+// AVPlayerLooper; image-only avatars become the poster. Probing runs
+// on page load, on account switch, on foreground, and every 15s, so
+// changing the avatar in the account syncs here without reinstall.
+// Explicitly logged out -> native Muse default (Jolly) and the cache
+// for that account is cleared. Inconclusive probe (page still loading)
+// keeps whatever is showing. No repo-avatar polling anymore.
+final class ChatWebRegistry {
+    static let shared = ChatWebRegistry()
+    private final class WeakBox { weak var webView: WKWebView?; init(_ w: WKWebView) { webView = w } }
+    private var boxes: [Int: WeakBox] = [:]
+    var onPageLoaded: ((Int) -> Void)?
+    func register(_ account: Int, _ webView: WKWebView) { boxes[account] = WeakBox(webView) }
+    func webView(_ account: Int) -> WKWebView? { boxes[account]?.webView }
+}
+
 final class AvatarPlayer: ObservableObject {
     let player = AVQueuePlayer()
     @Published var poster: UIImage? = nil
+    @Published var hasVideo = false
     private var looper: AVPlayerLooper?
-    private var current = ""
-    private let base = "https://raw.githubusercontent.com/wangngwang192-2026/xiaozuo-window-app/main/avatar"
+    private var currentState = "idle"
+    private var account = 0
+    private var probing = false
+    private var playingURL: URL? = nil
     private var dir: URL {
         let d = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
             .appendingPathComponent("avatar", isDirectory: true)
         try? FileManager.default.createDirectory(at: d, withIntermediateDirectories: true)
         return d
     }
+    private func cacheVideo(_ a: Int) -> URL { dir.appendingPathComponent("acct\(a).mp4") }
+    private func cachePoster(_ a: Int) -> URL { dir.appendingPathComponent("acct\(a).jpg") }
+    private func jolly() -> UIImage? {
+        Bundle.main.url(forResource: "avatar-jolly", withExtension: "jpg")
+            .flatMap { UIImage(contentsOfFile: $0.path) }
+    }
+
     init() {
         player.isMuted = true
-        if let img = UIImage(contentsOfFile: dir.appendingPathComponent("current.jpg").path) { poster = img }
-        else if let url = Bundle.main.url(forResource: "avatar-poster", withExtension: "jpg"),
-                let img = UIImage(contentsOfFile: url.path) { poster = img }
-        play("idle")
-        Task { await syncLoop() }
-    }
-    private func localURL(_ state: String) -> URL? {
-        let remote = dir.appendingPathComponent("\(state).mp4")
-        if FileManager.default.fileExists(atPath: remote.path) { return remote }
-        return Bundle.main.url(forResource: "avatar-\(state)", withExtension: "mp4")
-    }
-    func play(_ state: String, force: Bool = false) {
-        guard force || state != current, let url = localURL(state) else { return }
-        current = state
-        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
-        player.play()
-    }
-    private func syncLoop() async {
-        while !Task.isCancelled {
-            await syncOnce()
-            try? await Task.sleep(nanoseconds: 60_000_000_000)
+        showCached(account)
+        ChatWebRegistry.shared.onPageLoaded = { [weak self] a in
+            guard let self, a == self.account else { return }
+            Task { @MainActor in await self.probe() }
         }
-    }
-    private func syncOnce() async {
-        var changedCurrent = false
-        for name in ["current.jpg", "idle.mp4", "listen.mp4", "speak.mp4"] {
-            guard let url = URL(string: "\(base)/\(name)?t=\(Int(Date().timeIntervalSince1970))"),
-                  let (data, resp) = try? await URLSession.shared.data(from: url),
-                  (resp as? HTTPURLResponse)?.statusCode == 200, data.count > 1000 else { continue }
-            let dest = dir.appendingPathComponent(name)
-            if (try? Data(contentsOf: dest)) == data { continue }
-            try? data.write(to: dest, options: .atomic)
-            if name == "\(current).mp4" { changedCurrent = true }
-            if name == "current.jpg", let img = UIImage(data: data) {
-                await MainActor.run { self.poster = img }
+        NotificationCenter.default.addObserver(
+            forName: UIApplication.didBecomeActiveNotification, object: nil, queue: .main) { [weak self] _ in
+            guard let self else { return }
+            Task { @MainActor in await self.probe() }
+        }
+        Task { @MainActor in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 15_000_000_000)
+                await probe()
             }
         }
-        if changedCurrent { await MainActor.run { self.play(self.current, force: true) } }
     }
+
+    func setAccount(_ a: Int) {
+        guard a != account else { return }
+        account = a
+        showCached(a)
+        Task { @MainActor in await probe() }
+    }
+
+    private func showCached(_ a: Int) {
+        if let img = UIImage(contentsOfFile: cachePoster(a).path) { poster = img }
+        else { poster = jolly() }
+        let v = cacheVideo(a)
+        if FileManager.default.fileExists(atPath: v.path) { playFile(v) }
+        else { stopVideo() }
+    }
+
+    private func playFile(_ url: URL, force: Bool = false) {
+        // force: cache file overwritten at same path with a new avatar;
+        // the looper still holds the old item.
+        guard force || playingURL != url else { player.play(); return }
+        playingURL = url
+        looper = AVPlayerLooper(player: player, templateItem: AVPlayerItem(url: url))
+        hasVideo = true
+        player.play()
+    }
+    private func stopVideo() {
+        playingURL = nil
+        looper = nil
+        hasVideo = false
+        player.pause()
+        player.removeAllItems()
+    }
+    // One synced account video serves every state; switching state only
+    // changes the ring color in the UI, never restarts the loop.
+    func play(_ state: String) {
+        currentState = state
+        if hasVideo { player.play() }
+    }
+
+    private func cookieHeader(_ a: Int) async -> String {
+        let store = WKWebsiteDataStore(forIdentifier: accountStores[a]).httpCookieStore
+        let cookies: [HTTPCookie] = await withCheckedContinuation { cont in
+            store.getAllCookies { cont.resume(returning: $0) }
+        }
+        let now = Date()
+        return cookies.filter { c in
+            let d = c.domain.lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "."))
+            guard d == "muse.ai" || d.hasSuffix(".muse.ai") else { return false }
+            if let exp = c.expiresDate, exp <= now { return false }
+            return true
+        }.map { "\($0.name)=\($0.value)" }.joined(separator: "; ")
+    }
+
+    private func download(_ url: URL, account a: Int) async -> Data? {
+        var req = URLRequest(url: url)
+        req.timeoutInterval = 20
+        if (url.host ?? "").hasSuffix("muse.ai") {
+            let header = await cookieHeader(a)
+            if !header.isEmpty { req.setValue(header, forHTTPHeaderField: "Cookie") }
+        }
+        guard let (data, resp) = try? await URLSession.shared.data(for: req),
+              (resp as? HTTPURLResponse)?.statusCode == 200, data.count > 1000
+        else { return nil }
+        return data
+    }
+
+    @MainActor
+    func probe() async {
+        guard !probing, let wv = ChatWebRegistry.shared.webView(account) else { return }
+        probing = true
+        defer { probing = false }
+        let a = account
+        let known = UserDefaults.standard.string(forKey: "avatarSrc\(a)") ?? ""
+        guard let result = try? await wv.callAsyncJavaScript(
+                Self.probeJS, arguments: ["knownURL": known], in: nil, contentWorld: .page),
+              let json = result as? String,
+              let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
+        else { return }
+        let status = (obj["status"] as? String) ?? "unknown"
+        if status == "loggedOut" {
+            try? FileManager.default.removeItem(at: cacheVideo(a))
+            try? FileManager.default.removeItem(at: cachePoster(a))
+            UserDefaults.standard.removeObject(forKey: "avatarSrc\(a)")
+            if a == account { poster = jolly(); stopVideo() }
+            return
+        }
+        guard status == "found" else { return }
+        let src = (obj["url"] as? String) ?? ""
+        let isVideo = (obj["video"] as? Bool) ?? false
+        // Poster frame drawn in-page (works even for blob videos).
+        if let frame = obj["frame"] as? String,
+           let comma = frame.firstIndex(of: ","),
+           let data = Data(base64Encoded: String(frame[frame.index(after: comma)...])),
+           let img = UIImage(data: data),
+           (try? Data(contentsOf: cachePoster(a))) != data {
+            try? data.write(to: cachePoster(a), options: .atomic)
+            if a == account { poster = img }
+        }
+        if isVideo, let url = URL(string: src), src.hasPrefix("http") {
+            if src == known, FileManager.default.fileExists(atPath: cacheVideo(a).path) {
+                if a == account { playFile(cacheVideo(a)) }
+                return
+            }
+            if let data = await download(url, account: a), data.count > 10_000,
+               data.range(of: Data("ftyp".utf8)) != nil {
+                try? data.write(to: cacheVideo(a), options: .atomic)
+                UserDefaults.standard.set(src, forKey: "avatarSrc\(a)")
+                if a == account { playFile(cacheVideo(a), force: true) }
+                return
+            }
+            // Download failed: keep poster, do not fake animation.
+            if a == account, playingURL == nil { hasVideo = false }
+            return
+        }
+        // Image-only avatar.
+        if !src.isEmpty, src.hasPrefix("http"), let url = URL(string: src),
+           src != known, let data = await download(url, account: a),
+           let img = UIImage(data: data) {
+            try? data.write(to: cachePoster(a), options: .atomic)
+            UserDefaults.standard.set(src, forKey: "avatarSrc\(a)")
+            try? FileManager.default.removeItem(at: cacheVideo(a))
+            if a == account { poster = img; stopVideo() }
+        }
+    }
+
+    // Selectors from the experimental build's probe; simplified: no name
+    // extraction, no 60-frame sampling (direct video link or poster).
+    private static let probeJS = """
+    const path = location.pathname || '';
+    const bodyText = (document.body && document.body.innerText || '').slice(0, 4000);
+    const loginInput = document.querySelector('input[type="password"]')
+      || document.querySelector('input[placeholder*="手机号或邮箱"]')
+      || document.querySelector('input[placeholder*="Phone or email" i]');
+    const loginText = bodyText.includes('登录或创建账户') || bodyText.includes('Log in or create');
+    const sels = [
+      '[data-hatch-media-owner="avatar-layer"]',
+      '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) video',
+      '[data-hatch-avatar-host]:not([data-hatch-avatar-host-hidden="true"]) img',
+      '[data-hatch-avatar-host] video',
+      '[data-hatch-avatar-host] img',
+      '[data-hatch-avatar-media-static] video',
+      '[data-hatch-avatar-media-static] img',
+      '[class*="hatch-avatar"] video',
+      '[class*="hatch-avatar"] img',
+      '[data-avatar-parity-side] img',
+      '[data-testid*="avatar" i] img',
+      'header [class*="avatar" i] img',
+      '[class*="avatar" i] img',
+      'img[alt*="avatar" i]'
+    ];
+    const candidates = [];
+    for (const sel of sels) {
+      for (const el of document.querySelectorAll(sel)) {
+        if (el.closest && el.closest('.landing-rebus-avatar-slot')) continue;
+        const r = el.getBoundingClientRect();
+        if (r.width > 520) continue;
+        if (!candidates.includes(el)) candidates.push(el);
+      }
+    }
+    candidates.sort((a, b) => (b.tagName === 'VIDEO') - (a.tagName === 'VIDEO'));
+    const drawFrame = (el) => {
+      try {
+        const sw = el.tagName === 'VIDEO' ? el.videoWidth : el.naturalWidth;
+        const sh = el.tagName === 'VIDEO' ? el.videoHeight : el.naturalHeight;
+        if (!sw || !sh) return '';
+        const size = 360;
+        const c = document.createElement('canvas');
+        c.width = size; c.height = size;
+        const side = Math.min(sw, sh);
+        c.getContext('2d').drawImage(el, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, size, size);
+        return c.toDataURL('image/jpeg', 0.85);
+      } catch (_) { return ''; }
+    };
+    for (const el of candidates) {
+      const src = el.currentSrc || el.src || el.poster || '';
+      if (el.tagName === 'VIDEO') {
+        if (el.readyState < 2 && !src.startsWith('http')) continue;
+        const isFile = /^https?:/i.test(src) && /\\.(mp4|mov|m4v)([?#]|$)/i.test(src);
+        return JSON.stringify({status: 'found', url: src, video: isFile,
+                               frame: src === knownURL ? '' : drawFrame(el)});
+      }
+      if (el.complete && el.naturalWidth >= 24) {
+        return JSON.stringify({status: 'found', url: src, video: false,
+                               frame: src === knownURL ? '' : drawFrame(el)});
+      }
+    }
+    if (loginInput || loginText || /login|auth/i.test(path)) {
+      return JSON.stringify({status: 'loggedOut', url: '', video: false, frame: ''});
+    }
+    return JSON.stringify({status: 'unknown', url: '', video: false, frame: ''});
+    """
 }
 
 struct AvatarVideoView: UIViewRepresentable {
@@ -138,21 +334,35 @@ final class PlayerUIView: UIView {
 struct IsolatedWebView: UIViewRepresentable {
     let url: URL
     let storeID: UUID?
+    var accountIndex: Int? = nil
+    func makeCoordinator() -> Coordinator { Coordinator(accountIndex: accountIndex) }
+    final class Coordinator: NSObject, WKNavigationDelegate {
+        let accountIndex: Int?
+        init(accountIndex: Int?) { self.accountIndex = accountIndex }
+        func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
+            if let a = accountIndex { ChatWebRegistry.shared.onPageLoaded?(a) }
+        }
+    }
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
+        cfg.mediaTypesRequiringUserActionForPlayback = []
         let wv = WKWebView(frame: .zero, configuration: cfg)
+        wv.navigationDelegate = context.coordinator
+        if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
         // UIKit inset adjustment on top caused a second snap on dismissal.
-        // The page's own visual-viewport keyboard lift is left alone: the
-        // window geometry below keeps the webview's bottom edge invariant
-        // while the keyboard is up, so that lift amount never changes and
-        // there is nothing to rebound.
+        // The page's own visual-viewport keyboard lift is left alone; the
+        // window rigidly layout-moves up with the keyboard (see
+        // KeyboardObserver) so WebKit tracks the frame every frame.
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         WKWebView.removeInputAccessoryBar()
         wv.isOpaque = true
-        wv.backgroundColor = .white
-        wv.scrollView.backgroundColor = .white
+        // Chat page is dark; a white webview bg flashed at the edges.
+        let bg: UIColor = accountIndex != nil
+            ? UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1) : .white
+        wv.backgroundColor = bg
+        wv.scrollView.backgroundColor = bg
         wv.load(URLRequest(url: url))
         return wv
     }
@@ -295,33 +505,25 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Keyboard: silky push-up WITHOUT double-lift.
-// The page already lifts its composer above the keyboard by shrinking its
-// visual viewport by (keyboard overlap with the webview). Any whole-
-// container offset X is exactly cancelled by that mechanism once WebKit
-// recomputes the overlap from the shifted frame: transient blank gap of X,
-// then a hard rebound of X (0.4.5). Locking the viewport instead (0.4.6)
-// left the page lift in place on this WKWebView and stacked both lifts:
-// huge gap, avatar pushed off. So neither fight it nor lock it.
+// MARK: - Keyboard: rigid push-up, like the beginning, minus the rebound.
+// History: safe-area shrink hitched at dismiss end; whole-desktop
+// transform offset (0.4.5) left a blank gap then rebounded; viewport
+// lock (0.4.6) stacked both lifts; per-frame webview resize (0.4.7)
+// flickered/ghosted; frozen webview + growing outer frame (0.4.8/0.4.9)
+// killed the rebound but revealed a strip above the frozen content --
+// filled with systemBackground, pure black in dark mode against the
+// dark page: the big black bar + stretched look the owner rejected.
 //
-// Invariant-webview trick (0.4.8): the WKWebView's size AND screen
-// position are frozen for the whole keyboard animation — it is never
-// resized or moved per frame, so the page never reflows against the
-// native animation (that per-frame resize was the 0.4.7 flicker: ghost
-// double layers, squashing,叠影). Only the window's outer frame animates:
-// top edge rises by `lift`, height grows by `lift`, bottom edge invariant,
-// revealing a strip above the frozen webview (filled with page-white, reads
-// as extra top padding). Keyboard overlap with the webview is therefore
-// constant, the page's own visual-viewport lift is constant, and the
-// composer rides the keyboard exactly like in Safari:贴着键盘, no blank
-// gap, no rebound. Window never gets shorter; avatar shrinks to make room
-// for the rising window top and stays below the Dynamic Island. A snapshot
-// overlay was rejected: the snapshot's composer sits at its pre-keyboard
-// spot, gets covered by the rising keyboard, then pops back贴键盘 at the
-// swap — same flash, different costume. One animated state (overlap)
-// drives everything with the keyboard's own duration + curve; duplicate
-// notifications are deduped. ignoresSafeArea(.keyboard) prevents a second
-// safe-area layout pass.
+// Now: the window moves up RIGIDLY (frame + content together, size
+// frozen, no revealed strip, no deformation) by kbLift with the
+// keyboard's own duration + curve, avatar shrinks to make room. The
+// move is done with layout position, NOT a transform offset: the
+// WKWebView's frame origin really changes every animation frame, so
+// WebKit recomputes its visual-viewport keyboard lift continuously
+// and the composer stays glued to the keyboard instead of gapping
+// then snapping back (the 0.4.5 transform never changed the frame,
+// so compensation only landed at animation end). Window height never
+// shrinks; dismiss is the exact mirror (normalized progress, 0.4.9).
 final class KeyboardObserver: ObservableObject {
     // 0...1, normalized by the actual keyboard height. The old code
     // animated raw overlap and derived progress as min(1, overlap/320):
@@ -393,11 +595,16 @@ struct DesktopView: View {
                         if let poster = avatar.poster {
                             Image(uiImage: poster).resizable().scaledToFill()
                         }
-                        AvatarVideoView(player: avatar.player)
+                        if avatar.hasVideo {
+                            AvatarVideoView(player: avatar.player)
+                        }
                     }
                     .frame(width: avatarSize, height: avatarSize)
                     .clipShape(Circle())
-                    .overlay(Circle().stroke(.white.opacity(0.8), lineWidth: 2))
+                    .overlay(Circle().stroke(
+                        model.avatarState == "listen" ? Color.cyan
+                        : model.avatarState == "speak" ? Color.orange
+                        : Color.white.opacity(0.8), lineWidth: 2))
                     .onTapGesture {
                         withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.focus(.chat) }
                     }
@@ -421,7 +628,8 @@ struct DesktopView: View {
 
                 VStack { Spacer(); taskbar }
             }
-            .onAppear { model.layoutDefault(geo.size) }
+            .onAppear { model.layoutDefault(geo.size); avatar.setAccount(model.account) }
+            .onChange(of: model.account) { _, new in avatar.setAccount(new) }
         }
         // Safe area never resizes for the keyboard (no second layout pass);
         // kbLift-derived geometry above does all the moving.
@@ -529,40 +737,32 @@ struct WindowView: View {
                       height: b.height + dragTranslation.height)
     }
 
-    // Keyboard geometry: outer frame top up by kbLift, height +kbLift,
-    // bottom edge invariant on screen (see KeyboardObserver). The content
-    // itself is FROZEN: fixed height, offset down by kbLift inside the
-    // growing frame, so its screen rect never changes during the animation
-    // and the webview is never resized/moved per frame (0.4.7 flicker).
-    // The revealed strip above it is page-white padding. Window height
-    // never shrinks.
-    var dispSize: CGSize { CGSize(width: effSize.width, height: effSize.height + kbLift) }
-    var dispOffset: CGSize { CGSize(width: effOffset.width, height: effOffset.height - kbLift / 2) }
+    // Keyboard geometry: rigid layout move up by kbLift (bottom padding
+    // 2*kbLift shifts the centered frame up kbLift), size frozen (see
+    // KeyboardObserver). No strip, no resize, no deformation. Padding,
+    // not .position (which would fill the screen and block touches) and
+    // not .offset (transform: frame never moves, rebound returns).
 
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            ZStack(alignment: .top) {
-                Color(.systemBackground)
-                WindowContent(kind: win.kind, account: model.account,
-                              avatarState: model.avatarState, avatar: avatar) { state in
-                    model.avatarState = state; avatar.play(state)
-                }
-                .equatable()
-                .frame(width: effSize.width, height: max(120, effSize.height - 42))
-                .offset(y: kbLift)
+            WindowContent(kind: win.kind, account: model.account,
+                          avatarState: model.avatarState, avatar: avatar) { state in
+                model.avatarState = state; avatar.play(state)
             }
-            .frame(width: effSize.width, height: max(120, effSize.height - 42) + kbLift)
+            .equatable()
+            .frame(width: effSize.width, height: max(120, effSize.height - 42))
             .clipped()
         }
-        .frame(width: dispSize.width, height: dispSize.height)
+        .frame(width: effSize.width, height: effSize.height)
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
         // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
         .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
         .overlay(alignment: .bottomTrailing) { resizeHandle }
-        .offset(dispOffset)
+        .padding(.bottom, kbLift * 2)
+        .offset(effOffset)
         // Sync local base when geometry changes externally (default layout etc.),
         // never while dragging, so position stays continuous.
         .onChange(of: win.offset) { _, new in if !dragging { baseOffset = new } }
@@ -642,7 +842,7 @@ struct ChatWebViews: View {
             ForEach(0..<3, id: \.self) { i in
                 if warmed.contains(i) {
                     IsolatedWebView(url: URL(string: "https://muse.ai")!,
-                                    storeID: accountStores[i])
+                                    storeID: accountStores[i], accountIndex: i)
                         .opacity(i == account ? 1 : 0)
                         .allowsHitTesting(i == account)
                 }
