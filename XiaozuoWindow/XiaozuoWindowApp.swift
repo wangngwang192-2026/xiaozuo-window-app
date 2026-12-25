@@ -323,23 +323,44 @@ struct ShareSheet: UIViewControllerRepresentable {
 // notifications are deduped. ignoresSafeArea(.keyboard) prevents a second
 // safe-area layout pass.
 final class KeyboardObserver: ObservableObject {
-    @Published var overlap: CGFloat = 0
+    // 0...1, normalized by the actual keyboard height. The old code
+    // animated raw overlap and derived progress as min(1, overlap/320):
+    // opening looked fine (progress rises immediately), but on dismiss
+    // overlap falls from ~340 to 320 with progress pinned at 1, then the
+    // whole drop happens in the last sliver — a hard snap back with no
+    // visible slide-down (0.4.8 owner report). Animating normalized
+    // progress makes dismiss the exact mirror of opening.
+    @Published var progress: CGFloat = 0
     private var lastTarget: CGFloat = 0
+    private var kbHeight: CGFloat = 320
     init() {
         NotificationCenter.default.addObserver(
             self, selector: #selector(onKeyboardFrame(_:)),
             name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
+        // Backup: some dismiss paths (third-party keyboards, accessory
+        // done) report hide more reliably than a frame change to zero.
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(onKeyboardHide(_:)),
+            name: UIResponder.keyboardWillHideNotification, object: nil)
     }
     @objc private func onKeyboardFrame(_ note: Notification) {
         guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
         else { return }
         let target = max(0, UIScreen.main.bounds.height - end.origin.y)
+        apply(target: target, note: note)
+    }
+    @objc private func onKeyboardHide(_ note: Notification) {
+        apply(target: 0, note: note)
+    }
+    private func apply(target: CGFloat, note: Notification) {
         guard abs(target - lastTarget) > 0.5 else { return }
         lastTarget = target
-        let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        if target > 1 { kbHeight = target }
+        var duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        if duration <= 0 { duration = 0.25 }
         // System keyboard curve (raw value 7) ≈ cubic-bezier(0.38, 0.7, 0.125, 1.0)
         withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
-            overlap = target
+            progress = target > 1 ? min(1, target / kbHeight) : 0
         }
     }
 }
@@ -354,7 +375,7 @@ struct DesktopView: View {
     // 0...1 keyboard progress; lift caps at 64pt so the rising window top
     // (default top reserve 228 -> 164) stops right below the shrunken
     // avatar (112 + buttons), clear of the Dynamic Island.
-    var kbProgress: CGFloat { min(1, kb.overlap / 320) }
+    var kbProgress: CGFloat { kb.progress }
     var kbLift: CGFloat { 64 * kbProgress }
     var avatarSize: CGFloat { 168 - 56 * kbProgress }
 
