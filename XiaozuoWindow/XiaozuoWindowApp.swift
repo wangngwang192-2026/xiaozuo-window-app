@@ -688,9 +688,9 @@ struct DesktopView: View {
     // 0...1 keyboard progress; lift caps at 64pt so the rising window top
     // (default top reserve 228 -> 164) stops right below the shrunken
     // avatar (112 + buttons), clear of the Dynamic Island.
-    var kbProgress: CGFloat { kb.progress }
-    var kbLift: CGFloat { 64 * kbProgress }
-    var avatarSize: CGFloat { 168 - 56 * kbProgress }
+    var kbProgress: CGFloat { 0 } // isolation test: keyboard lift disabled
+    var kbLift: CGFloat { 0 }
+    var avatarSize: CGFloat { 168 }
 
     var body: some View {
         GeometryReader { geo in
