@@ -91,6 +91,7 @@ final class AvatarPlayer: ObservableObject {
     @Published var poster: UIImage? = nil
     @Published var hasVideo = false
     @Published var videoReady = false
+    @Published var diag = "探针未跑"
     private var statusObs: NSKeyValueObservation?
     private var rateObs: NSKeyValueObservation?
     private var looper: AVPlayerLooper?
@@ -170,8 +171,8 @@ final class AvatarPlayer: ObservableObject {
         statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
             Task { @MainActor in
                 guard let self, self.playingURL == url else { return }
-                if it.status == .readyToPlay { self.videoReady = true; self.player.play() }
-                else if it.status == .failed { self.stopVideo() }
+                if it.status == .readyToPlay { self.videoReady = true; self.self.diag += " | 播放中"; self.player.play() }
+                else if it.status == .failed { self.diag = "视频播放失败 \(it.error?.localizedDescription ?? \"?\")"; self.stopVideo() }
             }
         }
         looper = AVPlayerLooper(player: player, templateItem: item)
@@ -230,13 +231,14 @@ final class AvatarPlayer: ObservableObject {
         // Only claim "known" when the cached file really exists, else the
         // probe must fetch the bytes again.
         let stored = UserDefaults.standard.string(forKey: "avatarSrc\(a)") ?? ""
-        let known = (!stored.isEmpty && FileManager.default.fileExists(atPath: cacheVideo(a).path)) ? stored : ""
+        let known = (!stored.isEmpty && videoReady && FileManager.default.fileExists(atPath: cacheVideo(a).path)) ? stored : ""
         guard let result = try? await wv.callAsyncJavaScript(
                 Self.probeJS, arguments: ["knownURL": known], in: nil, contentWorld: .page),
               let json = result as? String,
               let obj = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any]
         else { return }
         let status = (obj["status"] as? String) ?? "unknown"
+        diag = (obj["diag"] as? String) ?? status
         if status == "loggedOut" {
             try? FileManager.default.removeItem(at: cacheVideo(a))
             try? FileManager.default.removeItem(at: cachePoster(a))
@@ -345,12 +347,12 @@ final class AvatarPlayer: ObservableObject {
         const side = Math.min(sw, sh);
         c.getContext('2d').drawImage(el, (sw - side) / 2, (sh - side) / 2, side, side, 0, 0, size, size);
         return c.toDataURL('image/jpeg', 0.85);
-      } catch (_) { return ''; }
+      } catch (e) { window.__fetchErr = String(e).slice(0, 60); return ''; }
     };
     const fetchBytes = async (src) => {
       try {
         const r = await fetch(src, {credentials: 'include'});
-        if (!r.ok) return '';
+        if (!r.ok) { window.__fetchErr = 'http' + r.status; return ''; }
         const buf = await r.arrayBuffer();
         if (buf.byteLength < 10000 || buf.byteLength > 3000000) return '';
         const u8 = new Uint8Array(buf);
@@ -359,7 +361,7 @@ final class AvatarPlayer: ObservableObject {
           bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
         }
         return btoa(bin);
-      } catch (_) { return ''; }
+      } catch (e) { window.__fetchErr = String(e).slice(0, 60); return ''; }
     };
     for (const el of candidates) {
       const src = el.currentSrc || el.src
@@ -368,11 +370,13 @@ final class AvatarPlayer: ObservableObject {
         if (!src) continue;
         const bytes = src === knownURL ? '' : await fetchBytes(src);
         return JSON.stringify({status: 'found', url: src, video: true, bytes,
-                               frame: src === knownURL ? '' : drawFrame(el)});
+                               frame: src === knownURL ? '' : drawFrame(el),
+                               diag: 'video候选' + candidates.length + ' src=' + src.slice(0, 28) + ' 字节=' + bytes.length + (window.__fetchErr ? ' err=' + window.__fetchErr : '')});
       }
       if (el.complete && el.naturalWidth >= 24) {
         return JSON.stringify({status: 'found', url: src, video: false,
-                               frame: src === knownURL ? '' : drawFrame(el)});
+                               frame: src === knownURL ? '' : drawFrame(el),
+                               diag: '只有图片候选' + candidates.length + ' src=' + src.slice(0, 28)});
       }
     }
     const recorded = (window.__avatarMedia || []).filter(
@@ -380,12 +384,12 @@ final class AvatarPlayer: ObservableObject {
     if (recorded.length) {
       const src = recorded[recorded.length - 1];
       const bytes = src === knownURL ? '' : await fetchBytes(src);
-      return JSON.stringify({status: 'found', url: src, video: true, bytes, frame: ''});
+      return JSON.stringify({status: 'found', url: src, video: true, bytes, frame: '', diag: '钩子视频 字节=' + bytes.length + (window.__fetchErr ? ' err=' + window.__fetchErr : '')});
     }
     if (loginInput || loginText || /login|auth/i.test(path)) {
-      return JSON.stringify({status: 'loggedOut', url: '', video: false, frame: ''});
+      return JSON.stringify({status: 'loggedOut', url: '', video: false, frame: '', diag: '未登录'});
     }
-    return JSON.stringify({status: 'unknown', url: '', video: false, frame: ''});
+    return JSON.stringify({status: 'unknown', url: '', video: false, frame: '', diag: '没找到头像 候选' + candidates.length});
     """
 }
 
@@ -418,8 +422,9 @@ struct IsolatedWebView: UIViewRepresentable {
         cfg.allowsInlineMediaPlayback = true
         cfg.mediaTypesRequiringUserActionForPlayback = []
         if accountIndex != nil {
-            let js = "var m=document.querySelector('meta[name=viewport]');if(m&&!m.content.includes('interactive-widget')){m.content=m.content+',interactive-widget=resizes-content';}"
-            cfg.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            // No interactive-widget injection: resizes-content on iOS 27.3
+            // has WebKit jump/slide bugs (332686/336534) and stacks a second
+            // layout adjustment on the page's own visual-viewport lift.
             // Record avatar media the page itself loads (fetch/XHR/resource
             // timing) so the probe can find the real video URL even when
             // the DOM only holds a blob: or a poster.
@@ -708,6 +713,7 @@ struct DesktopView: View {
                     HStack(spacing: 8) {
                         stateButton("待机", "idle"); stateButton("倾听", "listen"); stateButton("说话", "speak")
                     }
+                    Text(avatar.diag).font(.system(size: 10)).foregroundColor(.white.opacity(0.75)).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 24)
                     Spacer()
                 }
                 .padding(.top, 6)
@@ -717,7 +723,7 @@ struct DesktopView: View {
                 // WKWebViews (and login sessions / loaded pages) survive;
                 // reopening is instant instead of a full reload.
                 ForEach(model.windows) { win in
-                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: kbLift, kbHeight: kb.height, kbProgress: kbProgress)
+                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: win.kind == .chat ? kbLift : 0)
                         .zIndex(win.z)
                         .opacity(win.open && !win.minimized ? 1 : 0)
                         .allowsHitTesting(win.open && !win.minimized)
@@ -812,22 +818,15 @@ struct WindowView: View {
     @ObservedObject var avatar: AvatarPlayer
     let screen: CGSize
     var kbLift: CGFloat = 0
-    var kbHeight: CGFloat = 320
-    var kbProgress: CGFloat = 0
-    // Bottom-align: rigid lift alone (0.5.0) left the window's bottom
-    // edge below the keyboard top; the page composer glued to the
-    // visual-viewport bottom, so the strip between composer and
-    // keyboard showed as a black gap, then snapped. Now the frame
-    // bottom lands exactly on the keyboard top every animation frame:
-    // top rises kbLift, height absorbs the remaining overlap. No gap,
-    // no snap, dismiss mirrors.
-    var kbShrink: CGFloat {
-        guard kbProgress > 0, win.kind == .chat else { return 0 }
-        let bottom0 = screen.height / 2 + effOffset.height + effSize.height / 2
-        let kbTop = screen.height - kbHeight * kbProgress
-        return max(0, bottom0 - kbTop - kbLift)
-    }
-    var frameHeight: CGFloat { max(200, effSize.height - kbShrink) }
+    // Frozen-content geometry (0.4.8/0.4.9, owner-confirmed smooth open):
+    // outer frame top rises kbLift and grows kbLift, bottom edge invariant;
+    // content fixed size, offset down kbLift inside, so the WKWebView screen
+    // rect NEVER moves or resizes during the animation. Only the page's own
+    // visual-viewport lift moves the composer -- one layer moves, no double
+    // adjustment, no per-frame reflow flicker. Revealed strip is filled with
+    // the page's dark background color, not systemBackground black.
+    var dispSize: CGSize { CGSize(width: effSize.width, height: effSize.height + kbLift) }
+    var dispOffset: CGSize { CGSize(width: effOffset.width, height: effOffset.height - kbLift / 2) }
     @State var dragTranslation = CGSize.zero
     @State var resizeTranslation = CGSize.zero
     @State var dragging = false
@@ -850,32 +849,30 @@ struct WindowView: View {
                       height: b.height + dragTranslation.height)
     }
 
-    // Keyboard geometry: rigid layout move up by kbLift (bottom padding
-    // 2*kbLift shifts the centered frame up kbLift), size frozen (see
-    // KeyboardObserver). No strip, no resize, no deformation. Padding,
-    // not .position (which would fill the screen and block touches) and
-    // not .offset (transform: frame never moves, rebound returns).
-
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            WindowContent(kind: win.kind, account: model.account,
-                          avatarState: model.avatarState, avatar: avatar) { state in
-                model.avatarState = state; avatar.play(state)
+            ZStack(alignment: .top) {
+                Color(red: 0.09, green: 0.09, blue: 0.10)
+                WindowContent(kind: win.kind, account: model.account,
+                              avatarState: model.avatarState, avatar: avatar) { state in
+                    model.avatarState = state; avatar.play(state)
+                }
+                .equatable()
+                .frame(width: effSize.width, height: max(120, effSize.height - 42))
+                .offset(y: kbLift)
             }
-            .equatable()
-            .frame(width: effSize.width, height: max(120, frameHeight - 42))
+            .frame(width: effSize.width, height: max(120, effSize.height - 42) + kbLift)
             .clipped()
         }
-        .frame(width: effSize.width, height: frameHeight)
+        .frame(width: dispSize.width, height: dispSize.height)
         .background(Color(.systemBackground))
         .clipShape(RoundedRectangle(cornerRadius: 18))
         .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
         // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
         .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
         .overlay(alignment: .bottomTrailing) { resizeHandle }
-        .padding(.bottom, (kbLift + kbShrink / 2) * 2)
-        .offset(effOffset)
+        .offset(dispOffset)
         // Sync local base when geometry changes externally (default layout etc.),
         // never while dragging, so position stays continuous.
         .onChange(of: win.offset) { _, new in if !dragging { baseOffset = new } }
