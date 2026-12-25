@@ -155,11 +155,123 @@ let accountStores: [UUID] = [
     UUID(uuidString: "33333333-3333-4333-8333-333333333333")!,
 ]
 
+
+// MARK: - In-app update: check version.json in the repo, download the IPA
+// from GitHub Releases, hand it to the system share sheet so it can be
+// imported into 全能签 for signing/installing. No reinstall-from-chat needed
+// after this version; future releases only bump version.json + upload asset.
+struct UpdateInfo: Decodable {
+    let version: String
+    let ipaURL: String
+    enum CodingKeys: String, CodingKey { case version; case ipaURL = "ipa_url" }
+}
+struct ShareItem: Identifiable { let id = UUID(); let url: URL }
+
+final class Updater: NSObject, ObservableObject, URLSessionDownloadDelegate {
+    @Published var status: String? = nil        // alert message
+    @Published var busy = false                 // checking or downloading
+    @Published var progress: Double? = nil      // 0...1 while downloading
+    @Published var shareItem: ShareItem? = nil
+    private var session: URLSession?
+    private var pendingVersion = ""
+    private var downloadedURL: URL?
+
+    var currentVersion: String {
+        Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.4.1"
+    }
+    private func isNewer(_ remote: String, than local: String) -> Bool {
+        let r = remote.split(separator: ".").map { Int($0) ?? 0 }
+        let l = local.split(separator: ".").map { Int($0) ?? 0 }
+        for i in 0..<max(r.count, l.count) {
+            let rv = i < r.count ? r[i] : 0, lv = i < l.count ? l[i] : 0
+            if rv != lv { return rv > lv }
+        }
+        return false
+    }
+
+    func check() {
+        guard !busy else { return }
+        busy = true; progress = nil
+        Task {
+            let url = URL(string: "https://raw.githubusercontent.com/wangngwang192-2026/xiaozuo-window-app/main/version.json?t=\(Int(Date().timeIntervalSince1970))")!
+            var req = URLRequest(url: url); req.timeoutInterval = 15
+            req.cachePolicy = .reloadIgnoringLocalCacheData
+            do {
+                let (data, resp) = try await URLSession.shared.data(for: req)
+                guard (resp as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
+                let info = try JSONDecoder().decode(UpdateInfo.self, from: data)
+                await MainActor.run {
+                    if self.isNewer(info.version, than: self.currentVersion),
+                       let ipa = URL(string: info.ipaURL) {
+                        self.pendingVersion = info.version
+                        self.status = "发现新版本 \(info.version)（当前 \(self.currentVersion)），点下载后选全能签导入签名安装，账号数据保留。"
+                        self.pendingIPA = ipa
+                    } else {
+                        self.busy = false
+                        self.status = "已是最新版本 \(self.currentVersion)。"
+                    }
+                }
+            } catch {
+                await MainActor.run {
+                    self.busy = false
+                    self.status = "检查更新失败，网络拉不到版本信息。确认梯子开着再试。"
+                }
+            }
+        }
+    }
+    private var pendingIPA: URL?
+    func startDownload() {
+        guard let ipa = pendingIPA else { busy = false; return }
+        progress = 0
+        let cfg = URLSessionConfiguration.default
+        cfg.timeoutIntervalForRequest = 60
+        session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
+        session?.downloadTask(with: ipa).resume()
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didWriteData bytesWritten: Int64, totalBytesWritten: Int64,
+                    totalBytesExpectedToWrite: Int64) {
+        guard totalBytesExpectedToWrite > 0 else { return }
+        let p = Double(totalBytesWritten) / Double(totalBytesExpectedToWrite)
+        Task { @MainActor in self.progress = p }
+    }
+    func urlSession(_ session: URLSession, downloadTask: URLSessionDownloadTask,
+                    didFinishDownloadingTo location: URL) {
+        guard (downloadTask.response as? HTTPURLResponse)?.statusCode == 200 else { downloadedURL = nil; return }
+        let dest = FileManager.default.temporaryDirectory
+            .appendingPathComponent("XiaozuoWindow-unsigned.ipa")
+        try? FileManager.default.removeItem(at: dest)
+        do {
+            try FileManager.default.moveItem(at: location, to: dest)
+            downloadedURL = dest
+        } catch { downloadedURL = nil }
+    }
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        Task { @MainActor in
+            self.busy = false; self.progress = nil
+            if let url = self.downloadedURL, error == nil {
+                self.shareItem = ShareItem(url: url)
+            } else {
+                self.status = "新版安装包下载失败，网络问题。确认梯子开着再点更新重试。"
+            }
+            self.downloadedURL = nil
+        }
+    }
+}
+
+struct ShareSheet: UIViewControllerRepresentable {
+    let url: URL
+    func makeUIViewController(context: Context) -> UIActivityViewController {
+        UIActivityViewController(activityItems: [url], applicationActivities: nil)
+    }
+    func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
+}
+
 // MARK: - Desktop
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
-    @State var showUpdate = false
+    @StateObject var updater = Updater()
 
     var body: some View {
         GeometryReader { geo in
@@ -200,21 +312,30 @@ struct DesktopView: View {
             }
             .onAppear { model.layoutDefault(geo.size) }
         }
-        .alert("检查更新", isPresented: $showUpdate) {
-            Button("知道了", role: .cancel) {}
-        } message: { Text("当前版本 0.4.0。头像自动同步最新官方头像；应用更新走新安装包覆盖安装，账号数据保留。") }
+        .alert("检查更新", isPresented: Binding(
+            get: { updater.status != nil },
+            set: { if !$0 { updater.status = nil; if updater.progress == nil && updater.shareItem == nil { updater.busy = false } } })) {
+            if updater.status?.hasPrefix("发现新版本") == true {
+                Button("下载新版") { updater.status = nil; updater.startDownload() }
+                Button("取消", role: .cancel) { updater.busy = false }
+            } else {
+                Button("知道了", role: .cancel) {}
+            }
+        } message: { Text(updater.status ?? "") }
+        .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
     }
 
     var taskbar: some View {
         HStack(spacing: 22) {
             taskButton("message.fill", "聊天", .chat)
             taskButton("globe", "浏览器", .browser)
-            Button { showUpdate = true } label: {
+            Button { updater.check() } label: {
                 VStack(spacing: 2) {
                     Image(systemName: "arrow.down.circle").font(.system(size: 20))
-                    Text("更新").font(.caption2)
+                    Text(updater.progress != nil ? "下载\(Int((updater.progress ?? 0) * 100))%"
+                         : updater.busy ? "检查中" : "更新").font(.caption2)
                 }.foregroundColor(.white.opacity(0.85))
-            }
+            }.disabled(updater.busy)
         }
         .padding(.horizontal, 22).padding(.vertical, 6)
         .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 24))
