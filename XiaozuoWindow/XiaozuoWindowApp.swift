@@ -227,7 +227,10 @@ final class AvatarPlayer: ObservableObject {
         probing = true
         defer { probing = false }
         let a = account
-        let known = UserDefaults.standard.string(forKey: "avatarSrc\(a)") ?? ""
+        // Only claim "known" when the cached file really exists, else the
+        // probe must fetch the bytes again.
+        let stored = UserDefaults.standard.string(forKey: "avatarSrc\(a)") ?? ""
+        let known = (!stored.isEmpty && FileManager.default.fileExists(atPath: cacheVideo(a).path)) ? stored : ""
         guard let result = try? await wv.callAsyncJavaScript(
                 Self.probeJS, arguments: ["knownURL": known], in: nil, contentWorld: .page),
               let json = result as? String,
@@ -252,6 +255,16 @@ final class AvatarPlayer: ObservableObject {
            (try? Data(contentsOf: cachePoster(a))) != data {
             try? data.write(to: cachePoster(a), options: .atomic)
             if a == account { poster = img }
+        }
+        if isVideo, let b64 = obj["bytes"] as? String, !b64.isEmpty,
+           let data = Data(base64Encoded: b64), data.count > 10_000,
+           data.range(of: Data("ftyp".utf8)) != nil {
+            // Bytes fetched inside the page itself: works for blob: and
+            // signed/CDN links that a native download cannot reach.
+            try? data.write(to: cacheVideo(a), options: .atomic)
+            UserDefaults.standard.set(src, forKey: "avatarSrc\(a)")
+            if a == account { playFile(cacheVideo(a), force: true) }
+            return
         }
         if isVideo, let url = URL(string: src), src.hasPrefix("http") {
             if src == known, FileManager.default.fileExists(atPath: cacheVideo(a).path) {
@@ -334,18 +347,40 @@ final class AvatarPlayer: ObservableObject {
         return c.toDataURL('image/jpeg', 0.85);
       } catch (_) { return ''; }
     };
+    const fetchBytes = async (src) => {
+      try {
+        const r = await fetch(src, {credentials: 'include'});
+        if (!r.ok) return '';
+        const buf = await r.arrayBuffer();
+        if (buf.byteLength < 10000 || buf.byteLength > 3000000) return '';
+        const u8 = new Uint8Array(buf);
+        let bin = '';
+        for (let i = 0; i < u8.length; i += 32768) {
+          bin += String.fromCharCode.apply(null, u8.subarray(i, i + 32768));
+        }
+        return btoa(bin);
+      } catch (_) { return ''; }
+    };
     for (const el of candidates) {
-      const src = el.currentSrc || el.src || el.poster || '';
+      const src = el.currentSrc || el.src
+        || (el.querySelector && el.querySelector('source') || {}).src || el.poster || '';
       if (el.tagName === 'VIDEO') {
-        if (el.readyState < 2 && !src.startsWith('http')) continue;
-        const isFile = /^https?:/i.test(src) && /\\.(mp4|mov|m4v)([?#]|$)/i.test(src);
-        return JSON.stringify({status: 'found', url: src, video: isFile,
+        if (!src) continue;
+        const bytes = src === knownURL ? '' : await fetchBytes(src);
+        return JSON.stringify({status: 'found', url: src, video: true, bytes,
                                frame: src === knownURL ? '' : drawFrame(el)});
       }
       if (el.complete && el.naturalWidth >= 24) {
         return JSON.stringify({status: 'found', url: src, video: false,
                                frame: src === knownURL ? '' : drawFrame(el)});
       }
+    }
+    const recorded = (window.__avatarMedia || []).filter(
+      (u) => /\\.(mp4|mov|m4v)([?#]|$)/i.test(u));
+    if (recorded.length) {
+      const src = recorded[recorded.length - 1];
+      const bytes = src === knownURL ? '' : await fetchBytes(src);
+      return JSON.stringify({status: 'found', url: src, video: true, bytes, frame: ''});
     }
     if (loginInput || loginText || /login|auth/i.test(path)) {
       return JSON.stringify({status: 'loggedOut', url: '', video: false, frame: ''});
@@ -385,6 +420,29 @@ struct IsolatedWebView: UIViewRepresentable {
         if accountIndex != nil {
             let js = "var m=document.querySelector('meta[name=viewport]');if(m&&!m.content.includes('interactive-widget')){m.content=m.content+',interactive-widget=resizes-content';}"
             cfg.userContentController.addUserScript(WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            // Record avatar media the page itself loads (fetch/XHR/resource
+            // timing) so the probe can find the real video URL even when
+            // the DOM only holds a blob: or a poster.
+            let hook = """
+            window.__avatarMedia = window.__avatarMedia || [];
+            const rec = (u) => { try { u = String(u || '');
+              if (/\\.(mp4|mov|m4v|webp)([?#]|$)/i.test(u) || /avatar/i.test(u)) {
+                if (!window.__avatarMedia.includes(u)) window.__avatarMedia.push(u);
+              } } catch (_) {} };
+            const of = window.fetch;
+            if (of && !window.__avatarHooked) { window.__avatarHooked = true;
+              window.fetch = function(input, init) {
+                rec(typeof input === 'string' ? input : (input && input.url));
+                return of.apply(this, arguments);
+              };
+              const oo = XMLHttpRequest.prototype.open;
+              XMLHttpRequest.prototype.open = function(m, u) { rec(u); return oo.apply(this, arguments); };
+              try { new PerformanceObserver((l) => {
+                for (const e of l.getEntries()) rec(e.name);
+              }).observe({entryTypes: ['resource']}); } catch (_) {}
+            }
+            """
+            cfg.userContentController.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
         }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
