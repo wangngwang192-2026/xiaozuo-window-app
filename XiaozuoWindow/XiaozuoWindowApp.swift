@@ -146,6 +146,9 @@ struct IsolatedWebView: UIViewRepresentable {
         // Page handles the keyboard via visual viewport; UIKit inset
         // adjustment on top caused a second snap when dismissal finished.
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        wv.isOpaque = true
+        wv.backgroundColor = .white
+        wv.scrollView.backgroundColor = .white
         wv.load(URLRequest(url: url))
         return wv
     }
@@ -292,6 +295,12 @@ final class KeyboardObserver: ObservableObject {
             let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
             let screenH = UIScreen.main.bounds.height
             let newOverlap = max(0, screenH - end.minY)
+            // Align the starting frame with the keyboard's begin frame so
+            // the first animated frame does not jump (top hitch on show).
+            if let begin = (note.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue)?.cgRectValue {
+                var tx = Transaction(); tx.disablesAnimations = true
+                withTransaction(tx) { self.overlap = max(0, screenH - begin.minY) }
+            }
             // Keyboard curve (raw 7) approximated by its cubic bezier.
             withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
                 self.overlap = newOverlap
@@ -337,7 +346,7 @@ struct DesktopView: View {
                 }
                 .padding(.top, 6)
                 .zIndex(0)
-                .offset(y: -kbShift(geo))
+                .offset(y: -avatarShift(geo))
 
                 // Windows stay mounted even when closed/minimized so their
                 // WKWebViews (and login sessions / loaded pages) survive;
@@ -377,7 +386,13 @@ struct DesktopView: View {
     // Half the keyboard overlap beyond the home-indicator inset: exactly
     // how far the desktop center used to move when the safe area shrank.
     func kbShift(_ geo: GeometryProxy) -> CGFloat {
-        max(0, keyboard.overlap - geo.safeAreaInsets.bottom) / 2
+        // Reduced + capped: full half-overlap pushed the avatar behind
+        // the Dynamic Island. The web page's visual viewport already
+        // lifts its input above the keyboard, so the window needs less.
+        min(88, max(0, keyboard.overlap - geo.safeAreaInsets.bottom) * 0.30)
+    }
+    func avatarShift(_ geo: GeometryProxy) -> CGFloat {
+        min(34, max(0, keyboard.overlap - geo.safeAreaInsets.bottom) * 0.12)
     }
 
     var taskbar: some View {
