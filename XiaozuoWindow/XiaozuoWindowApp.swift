@@ -171,8 +171,8 @@ final class AvatarPlayer: ObservableObject {
         statusObs = item.observe(\.status, options: [.initial, .new]) { [weak self] it, _ in
             Task { @MainActor in
                 guard let self, self.playingURL == url else { return }
-                if it.status == .readyToPlay { self.videoReady = true; self.self.diag += " | 播放中"; self.player.play() }
-                else if it.status == .failed { self.diag = "视频播放失败 \(it.error?.localizedDescription ?? \"?\")"; self.stopVideo() }
+                if it.status == .readyToPlay { self.videoReady = true; self.diag += " | 播放中"; self.player.play() }
+                else if it.status == .failed { self.diag = "视频播放失败"; self.stopVideo() }
             }
         }
         looper = AVPlayerLooper(player: player, templateItem: item)
