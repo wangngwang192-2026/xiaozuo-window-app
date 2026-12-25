@@ -149,6 +149,7 @@ struct IsolatedWebView: UIViewRepresentable {
         // while the keyboard is up, so that lift amount never changes and
         // there is nothing to rebound.
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        WKWebView.removeInputAccessoryBar()
         wv.isOpaque = true
         wv.backgroundColor = .white
         wv.scrollView.backgroundColor = .white
@@ -156,6 +157,24 @@ struct IsolatedWebView: UIViewRepresentable {
         return wv
     }
     func updateUIView(_ wv: WKWebView, context: Context) {}
+}
+
+// Remove the ^ v ✓ form-accessory bar above the keyboard. It belongs to
+// the private WKContentView; swizzling its inputAccessoryView getter to
+// nil is the standard sideload-safe way. If the class ever disappears the
+// bar simply stays, nothing breaks.
+private final class NoAccessoryHelper: NSObject {
+    @objc var inputAccessoryView: UIView? { nil }
+}
+extension WKWebView {
+    private static let accessorySwizzled: Void = {
+        guard let cls = NSClassFromString("WKContentView"),
+              let orig = class_getInstanceMethod(cls, #selector(getter: UIResponder.inputAccessoryView)),
+              let repl = class_getInstanceMethod(NoAccessoryHelper.self, #selector(getter: NoAccessoryHelper.inputAccessoryView))
+        else { return }
+        method_exchangeImplementations(orig, repl)
+    }()
+    static func removeInputAccessoryBar() { _ = accessorySwizzled }
 }
 
 let accountStores: [UUID] = [
@@ -285,16 +304,22 @@ struct ShareSheet: UIViewControllerRepresentable {
 // left the page lift in place on this WKWebView and stacked both lifts:
 // huge gap, avatar pushed off. So neither fight it nor lock it.
 //
-// Invariant-bottom trick: when the keyboard rises, the window's TOP edge
-// moves up by `lift` and the webview extends DOWNWARD by the same `lift`
-// (window frame height +lift, center -lift/2). The webview's bottom edge
-// therefore never moves on screen, keyboard overlap with the webview is
-// constant, the page's own lift is constant, and the composer rides the
-// keyboard exactly like in Safari: one move,贴着键盘, no gap, no rebound.
-// Visible chat height does not shrink (page height grows by lift; the
-// extra bottom strip sits behind the keyboard). Avatar shrinks to make
-// room for the rising window top. One animated state (overlap) drives
-// everything, using the keyboard's own duration + curve; duplicate
+// Invariant-webview trick (0.4.8): the WKWebView's size AND screen
+// position are frozen for the whole keyboard animation — it is never
+// resized or moved per frame, so the page never reflows against the
+// native animation (that per-frame resize was the 0.4.7 flicker: ghost
+// double layers, squashing,叠影). Only the window's outer frame animates:
+// top edge rises by `lift`, height grows by `lift`, bottom edge invariant,
+// revealing a strip above the frozen webview (filled with page-white, reads
+// as extra top padding). Keyboard overlap with the webview is therefore
+// constant, the page's own visual-viewport lift is constant, and the
+// composer rides the keyboard exactly like in Safari:贴着键盘, no blank
+// gap, no rebound. Window never gets shorter; avatar shrinks to make room
+// for the rising window top and stays below the Dynamic Island. A snapshot
+// overlay was rejected: the snapshot's composer sits at its pre-keyboard
+// spot, gets covered by the rising keyboard, then pops back贴键盘 at the
+// swap — same flash, different costume. One animated state (overlap)
+// drives everything with the keyboard's own duration + curve; duplicate
 // notifications are deduped. ignoresSafeArea(.keyboard) prevents a second
 // safe-area layout pass.
 final class KeyboardObserver: ObservableObject {
@@ -326,11 +351,12 @@ struct DesktopView: View {
     @StateObject var updater = Updater()
     @StateObject var kb = KeyboardObserver()
 
-    // 0...1 keyboard progress; lift caps at 90pt so the rising window top
-    // (default top reserve 228) stops right below the shrunken avatar.
+    // 0...1 keyboard progress; lift caps at 64pt so the rising window top
+    // (default top reserve 228 -> 164) stops right below the shrunken
+    // avatar (112 + buttons), clear of the Dynamic Island.
     var kbProgress: CGFloat { min(1, kb.overlap / 320) }
-    var kbLift: CGFloat { 90 * kbProgress }
-    var avatarSize: CGFloat { 168 - 72 * kbProgress }
+    var kbLift: CGFloat { 64 * kbProgress }
+    var avatarSize: CGFloat { 168 - 56 * kbProgress }
 
     var body: some View {
         GeometryReader { geo in
@@ -482,20 +508,31 @@ struct WindowView: View {
                       height: b.height + dragTranslation.height)
     }
 
-    // Keyboard geometry: top edge up by kbLift, frame height +kbLift,
-    // bottom edge invariant on screen (see KeyboardObserver). Content
-    // height never shrinks; the added strip hides behind the keyboard.
+    // Keyboard geometry: outer frame top up by kbLift, height +kbLift,
+    // bottom edge invariant on screen (see KeyboardObserver). The content
+    // itself is FROZEN: fixed height, offset down by kbLift inside the
+    // growing frame, so its screen rect never changes during the animation
+    // and the webview is never resized/moved per frame (0.4.7 flicker).
+    // The revealed strip above it is page-white padding. Window height
+    // never shrinks.
     var dispSize: CGSize { CGSize(width: effSize.width, height: effSize.height + kbLift) }
     var dispOffset: CGSize { CGSize(width: effOffset.width, height: effOffset.height - kbLift / 2) }
 
     var body: some View {
         VStack(spacing: 0) {
             titleBar
-            WindowContent(kind: win.kind, account: model.account,
-                          avatarState: model.avatarState, avatar: avatar) { state in
-                model.avatarState = state; avatar.play(state)
+            ZStack(alignment: .top) {
+                Color(.systemBackground)
+                WindowContent(kind: win.kind, account: model.account,
+                              avatarState: model.avatarState, avatar: avatar) { state in
+                    model.avatarState = state; avatar.play(state)
+                }
+                .equatable()
+                .frame(width: effSize.width, height: max(120, effSize.height - 42))
+                .offset(y: kbLift)
             }
-            .equatable()
+            .frame(width: effSize.width, height: max(120, effSize.height - 42) + kbLift)
+            .clipped()
         }
         .frame(width: dispSize.width, height: dispSize.height)
         .background(Color(.systemBackground))
