@@ -138,14 +138,61 @@ final class PlayerUIView: UIView {
 struct IsolatedWebView: UIViewRepresentable {
     let url: URL
     let storeID: UUID?
+    // Chat pages only: lock the page viewport so the keyboard does NOT
+    // lift/scroll the composer itself. Double-lift (page visual viewport +
+    // our container offset) made a blank gap, then WebKit recomputed the
+    // keyboard overlap from the shifted frame and dropped the composer
+    // back — the visible rebound. With overlays-content the page layout
+    // and visual viewport stay put and WebKit skips its scroll adjustment;
+    // our synchronized container animation is the ONLY thing that lifts,
+    // sized so the composer lands right above the keyboard in one move.
+    var lockKeyboardViewport = false
+    // Belt and braces if the page ignores the viewport lock: pin the
+    // webview's own scroll offset to zero so WebKit's reveal-focused-input
+    // scroll cannot lift the composer a second time. Chat history scrolls
+    // in an inner div, not the window, so pinning costs nothing.
+    final class Coordinator: NSObject, UIScrollViewDelegate {
+        let lock: Bool
+        init(lock: Bool) { self.lock = lock }
+        func scrollViewDidScroll(_ sv: UIScrollView) {
+            if lock && sv.contentOffset != .zero {
+                sv.setContentOffset(.zero, animated: false)
+            }
+        }
+    }
+    func makeCoordinator() -> Coordinator { Coordinator(lock: lockKeyboardViewport) }
     func makeUIView(context: Context) -> WKWebView {
         let cfg = WKWebViewConfiguration()
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
+        if lockKeyboardViewport {
+            let js = """
+            (function(){var K='interactive-widget=overlays-content';
+            function fix(){var m=document.querySelector('meta[name="viewport"]');
+            if(!m){if(!document.head)return;m=document.createElement('meta');
+            m.name='viewport';m.content='width=device-width, initial-scale=1, viewport-fit=cover, '+K;
+            document.head.appendChild(m);return;}
+            var c=m.getAttribute('content')||'';
+            if(c.indexOf('overlays-content')>=0)return;
+            if(/interactive-widget\\s*=/.test(c))c=c.replace(/interactive-widget\\s*=\\s*[^,]+/i,K);
+            else c=c.replace(/,?\\s*$/,'')+', '+K;
+            m.setAttribute('content',c);}
+            fix();document.addEventListener('DOMContentLoaded',fix);
+            try{new MutationObserver(fix).observe(document.documentElement,
+            {childList:true,subtree:true,attributes:true,attributeFilter:['content']});}catch(e){}})();
+            """
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: js, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            cfg.userContentController.addUserScript(
+                WKUserScript(source: js, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+        }
         let wv = WKWebView(frame: .zero, configuration: cfg)
-        // Page handles the keyboard via visual viewport; UIKit inset
-        // adjustment on top caused a second snap when dismissal finished.
+        // UIKit inset adjustment on top caused a second snap on dismissal.
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        if lockKeyboardViewport {
+            wv.scrollView.bounces = false
+            wv.scrollView.delegate = context.coordinator
+        }
         wv.isOpaque = true
         wv.backgroundColor = .white
         wv.scrollView.backgroundColor = .white
@@ -284,11 +331,16 @@ struct ShareSheet: UIViewControllerRepresentable {
 final class KeyboardShift: ObservableObject {
     @Published var shift: CGFloat = 0
     private var lastTarget: CGFloat = 0
-    // Tunable: fraction of keyboard overlap to push, capped so the avatar
-    // stays clear of the Dynamic Island. Web page also lifts its own input
-    // via visual viewport, so a modest push is enough for the silky feel.
-    private let ratio: CGFloat = 0.22
-    private let cap: CGFloat = 72
+    // Physical distance from the chat window's bottom edge to the screen
+    // bottom, fed from DesktopView's real geometry (default ≈ dock reserve
+    // 72 + home-indicator safe area). The page viewport is locked
+    // (overlays-content), so this animation alone must lift the composer
+    // to just above the keyboard: shift = overlap - bottomGap - composer
+    // inset inside the page + desired gap above the keys. One move, lands
+    //贴着键盘, nothing left for the page to correct afterwards.
+    var bottomGap: CGFloat = 106
+    private let composerInset: CGFloat = 28  // composer bottom padding inside page (tunable)
+    private let desiredGap: CGFloat = 12     // composer-to-keyboard gap (tunable)
     init() {
         NotificationCenter.default.addObserver(
             self, selector: #selector(onKeyboardFrame(_:)),
@@ -299,7 +351,9 @@ final class KeyboardShift: ObservableObject {
         else { return }
         let screenH = UIScreen.main.bounds.height
         let overlap = max(0, screenH - end.origin.y)
-        let target = -min(overlap * ratio, cap)
+        let target = overlap > 0
+            ? -max(0, overlap - bottomGap - composerInset + desiredGap)
+            : 0
         guard abs(target - lastTarget) > 0.5 else { return }  // dedupe: no re-animation, no bounce
         lastTarget = target
         let duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
@@ -364,7 +418,10 @@ struct DesktopView: View {
                 }
                 .offset(y: kb.shift)
             }
-            .onAppear { model.layoutDefault(geo.size) }
+            .onAppear { model.layoutDefault(geo.size); updateKeyboardGap(geo) }
+            .onChange(of: model.windows.map {
+                "\($0.kind)\($0.offset.height)\($0.size.height)\($0.fullscreen)"
+            }) { _, _ in updateKeyboardGap(geo) }
         }
         // Safe area never resizes for the keyboard (no second layout pass);
         // the single container offset above does all the moving.
@@ -382,6 +439,18 @@ struct DesktopView: View {
         .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
     }
 
+
+    // Feed KeyboardShift the chat window's real bottom gap so its lift
+    // lands the composer right above the keyboard whatever the window
+    // geometry (default / dragged / resized / fullscreen).
+    func updateKeyboardGap(_ geo: GeometryProxy) {
+        guard let chat = model.windows.first(where: { $0.kind == .chat }) else { return }
+        let bottomInGeo = chat.fullscreen
+            ? geo.size.height - 83
+            : geo.size.height / 2 + chat.offset.height + chat.size.height / 2
+        kb.bottomGap = UIScreen.main.bounds.height
+            - (geo.safeAreaInsets.top + bottomInGeo)
+    }
 
     var taskbar: some View {
         HStack(spacing: 22) {
@@ -567,7 +636,8 @@ struct ChatWebViews: View {
             ForEach(0..<3, id: \.self) { i in
                 if warmed.contains(i) {
                     IsolatedWebView(url: URL(string: "https://muse.ai")!,
-                                    storeID: accountStores[i])
+                                    storeID: accountStores[i],
+                                    lockKeyboardViewport: true)
                         .opacity(i == account ? 1 : 0)
                         .allowsHitTesting(i == account)
                 }
