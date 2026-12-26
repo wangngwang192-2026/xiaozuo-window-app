@@ -545,7 +545,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                   if (baseX > 110 && baseX < window.innerWidth - 170) continue;
                   if (btn.querySelector('video')) continue;
                   if (btn.querySelector('img') && br.width > 56) continue;
-                  var bt = (btn.textContent || '').replace(/\s+/g, '').trim();
+                  var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
                   if (bt.length > 12) continue;
                   var dx = baseX > window.innerWidth / 2 ? -52 : (36 - baseX);
                   var dy = targetY - baseY;
@@ -565,7 +565,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                   return {left: Math.round(r.left), top: Math.round(r.top),
                           width: Math.round(r.width), height: Math.round(r.height),
                           label: (b.getAttribute('aria-label') || b.textContent || '')
-                            .replace(/\s+/g, ' ').trim().slice(0, 24)};
+                            .replace(/\\s+/g, ' ').trim().slice(0, 24)};
                 }).sort(function (a, b) { return a.left - b.left; });
                 window.__xzTopRects = rects;
                 // Sample the page's real background (body, then a
@@ -585,7 +585,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                 for (var q2 = 0; q2 < bgCands.length && !pageBg; q2++) {
                   if (!bgCands[q2]) continue;
                   var cbg = getComputedStyle(bgCands[q2]).backgroundColor || '';
-                  var mm = cbg.match(/rgba?\(([^)]+)\)/);
+                  var mm = cbg.match(/rgba?\\(([^)]+)\\)/);
                   if (mm) {
                     var nums = mm[1].split(',').map(Number);
                     if (nums.length < 4 || nums[3] > 0.05) pageBg = cbg;
