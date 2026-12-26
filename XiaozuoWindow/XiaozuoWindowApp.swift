@@ -367,7 +367,35 @@ struct IsolatedWebView: UIViewControllerRepresentable {
     let storeID: UUID?
     var accountIndex: Int? = nil
     func makeCoordinator() -> Coordinator { Coordinator(accountIndex: accountIndex) }
-    final class Coordinator: NSObject, WKNavigationDelegate {
+    final class Coordinator: NSObject, WKNavigationDelegate, WKScriptMessageHandler {
+        weak var webView: WKWebView?
+        private var lastDiag = ""
+        func userContentController(_ ucc: WKUserContentController,
+                                   didReceive message: WKScriptMessage) {
+            guard message.name == "xzDiag", let body = message.body as? String,
+                  body != lastDiag else { return }
+            lastDiag = body
+            NSLog("[xzDiag] %@", body)
+            guard let data = body.data(using: .utf8),
+                  let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let bgStr = obj["bg"] as? String else { return }
+            let nums = bgStr.replacingOccurrences(of: "rgba(", with: "")
+                .replacingOccurrences(of: "rgb(", with: "")
+                .replacingOccurrences(of: ")", with: "")
+                .split(separator: ",").compactMap { Double($0.trimmingCharacters(in: .whitespaces)) }
+            guard nums.count >= 3 else { return }
+            let color = UIColor(red: nums[0] / 255, green: nums[1] / 255,
+                                blue: nums[2] / 255, alpha: 1)
+            DispatchQueue.main.async { [weak self] in
+                guard let wv = self?.webView else { return }
+                wv.backgroundColor = color
+                wv.scrollView.backgroundColor = color
+                wv.superview?.backgroundColor = color
+                wv.window?.backgroundColor = color
+                NotificationCenter.default.post(
+                    name: Notification.Name("xzPageBg"), object: color)
+            }
+        }
         let accountIndex: Int?
         init(accountIndex: Int?) { self.accountIndex = accountIndex }
         func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
@@ -487,29 +515,90 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                 }
                 if (safeTop < 40) safeTop = window.innerHeight > 700 ? 59 : 20;
                 var targetY = safeTop + 26;
+                // Recompute the untransformed base every scan by
+                // subtracting the translate we already applied: a base
+                // recorded once at documentEnd goes stale when the SPA
+                // re-renders or lays out late, which left the left
+                // hamburger behind the status-bar clock while phone /
+                // gift (recorded correctly) moved down. Icon <img>
+                // buttons and labelled buttons are controls too; only
+                // the avatar host itself is excluded.
                 var controls = document.querySelectorAll('button,[role="button"],a');
+                var aligned = [];
                 for (var c = 0; c < controls.length; c++) {
                   var btn = controls[c];
-                  if (!btn.dataset.xzTopBase) {
-                    var br = btn.getBoundingClientRect();
-                    if (br.width === 0 || br.height === 0) continue;
-                    btn.dataset.xzTopBase = [br.left + br.width / 2, br.top + br.height / 2,
-                                             br.width, br.height].join(',');
-                  }
-                  var base = btn.dataset.xzTopBase.split(',').map(Number);
-                  if (base[1] > 180 || base[2] < 24 || base[2] > 84
-                      || base[3] < 24 || base[3] > 72) continue;
-                  if (btn.querySelector('video,img')) continue;
-                  var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
-                  if (bt.length > 2) continue;
-                  var dx = base[0] > window.innerWidth / 2 ? -52 : (36 - base[0]);
-                  var dy = targetY - base[1];
+                  if (btn.closest && btn.closest('[data-hatch-avatar-host],[class*="hatch-avatar"]')) continue;
+                  var br = btn.getBoundingClientRect();
+                  if (br.width === 0 || br.height === 0) continue;
+                  var tx = 0, ty = 0;
+                  try {
+                    var m = getComputedStyle(btn).transform;
+                    if (m && m.indexOf('matrix') === 0) {
+                      var parts = m.slice(m.indexOf('(') + 1, -1).split(',').map(Number);
+                      if (parts.length === 6) { tx = parts[4]; ty = parts[5]; }
+                    }
+                  } catch (_) {}
+                  var baseX = br.left + br.width / 2 - tx;
+                  var baseY = br.top + br.height / 2 - ty;
+                  if (baseY > 180 || br.width < 20 || br.width > 90
+                      || br.height < 20 || br.height > 80) continue;
+                  if (baseX > 110 && baseX < window.innerWidth - 170) continue;
+                  if (btn.querySelector('video')) continue;
+                  if (btn.querySelector('img') && br.width > 56) continue;
+                  var bt = (btn.textContent || '').replace(/\s+/g, '').trim();
+                  if (bt.length > 12) continue;
+                  var dx = baseX > window.innerWidth / 2 ? -52 : (36 - baseX);
+                  var dy = targetY - baseY;
+                  if (getComputedStyle(btn).position === 'static') btn.style.position = 'relative';
                   btn.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
                   btn.style.zIndex = '2147483000';
                   btn.style.opacity = '1';
                   btn.style.visibility = 'visible';
                   btn.style.pointerEvents = 'auto';
+                  aligned.push(btn);
                 }
+                // Report the three top buttons' real rects after
+                // alignment so top equality is checkable in the log /
+                // diagnostics instead of by eye.
+                var rects = aligned.map(function (b) {
+                  var r = b.getBoundingClientRect();
+                  return {left: Math.round(r.left), top: Math.round(r.top),
+                          width: Math.round(r.width), height: Math.round(r.height),
+                          label: (b.getAttribute('aria-label') || b.textContent || '')
+                            .replace(/\s+/g, ' ').trim().slice(0, 24)};
+                }).sort(function (a, b) { return a.left - b.left; });
+                window.__xzTopRects = rects;
+                // Sample the page's real background (body, then a
+                // full-viewport root child, then html) and hand it to
+                // native: keyboard corners / dismiss strip must match
+                // the page, not a hard-coded color. Theme changes are
+                // picked up by the 2s rescan.
+                var pageBg = '';
+                var bgCands = [document.body, document.documentElement];
+                if (document.body) {
+                  for (var q = 0; q < document.body.children.length; q++) {
+                    var ch = document.body.children[q], cr = ch.getBoundingClientRect();
+                    if (cr.width > window.innerWidth * 0.8
+                        && cr.height > window.innerHeight * 0.8) bgCands.splice(1, 0, ch);
+                  }
+                }
+                for (var q2 = 0; q2 < bgCands.length && !pageBg; q2++) {
+                  if (!bgCands[q2]) continue;
+                  var cbg = getComputedStyle(bgCands[q2]).backgroundColor || '';
+                  var mm = cbg.match(/rgba?\(([^)]+)\)/);
+                  if (mm) {
+                    var nums = mm[1].split(',').map(Number);
+                    if (nums.length < 4 || nums[3] > 0.05) pageBg = cbg;
+                  }
+                }
+                window.__xzPageBg = pageBg;
+                try {
+                  if (window.webkit && window.webkit.messageHandlers
+                      && window.webkit.messageHandlers.xzDiag) {
+                    window.webkit.messageHandlers.xzDiag.postMessage(
+                      JSON.stringify({rects: rects, bg: pageBg}));
+                  }
+                } catch (_) {}
                 if (window.__xzPadExtra !== undefined && window.__xzSetPad) {
                   window.__xzSetPad(window.__xzPadExtra, 0);
                 }
@@ -520,9 +609,20 @@ struct IsolatedWebView: UIViewControllerRepresentable {
             })();
             """
             cfg.userContentController.addUserScript(WKUserScript(source: hideTop, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
+            cfg.userContentController.add(context.coordinator, name: "xzDiag")
         }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
+        context.coordinator.webView = wv
+        if accountIndex != nil {
+            // Actually request dark: earlier builds only painted a
+            // dark body background in CSS, which the page's white
+            // root container covered, and never set the appearance,
+            // so prefers-color-scheme stayed light. If the page
+            // still renders light, the sampled color above makes
+            // every native layer follow the page instead.
+            wv.overrideUserInterfaceStyle = .dark
+        }
         if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
         // Keyboard: web view stays full height; the page's own
         // visualViewport lift handles opening (silky). Dismiss is
@@ -925,8 +1025,8 @@ struct DesktopView: View {
     @State private var browserMounted = false
     @State private var browserShown = false
 
-    private let bg = Color(red: 0.09, green: 0.09, blue: 0.10)
-    private let chatBg = Color(red: 0.09, green: 0.09, blue: 0.10)
+    @State private var bg = Color(red: 0.09, green: 0.09, blue: 0.10)
+    private var chatBg: Color { bg }
 
     var body: some View {
         GeometryReader { geo in
@@ -986,12 +1086,17 @@ struct DesktopView: View {
                 for scene in UIApplication.shared.connectedScenes {
                     (scene as? UIWindowScene)?.windows.forEach {
                         $0.backgroundColor = UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1)
+                        $0.overrideUserInterfaceStyle = .dark
                     }
                 }
                 setChatTopPad(big: true, duration: 0)
             }
             .onChange(of: model.account) { _, new in displayName = new == 0 ? "小左" : ""; avatar.setAccount(new); setChatTopPad(big: avatarProgress < 0.5, duration: 0) }
             .task(id: model.account) { await nameLoop() }
+            .onReceive(NotificationCenter.default.publisher(
+                for: Notification.Name("xzPageBg"))) { n in
+                if let c = n.object as? UIColor { bg = Color(c) }
+            }
             .onReceive(NotificationCenter.default.publisher(
                 for: UIResponder.keyboardWillShowNotification)) { n in
                 animateKeyboard(n, up: true)
