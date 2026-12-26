@@ -495,6 +495,7 @@ final class WebViewController: UIViewController {
     private var dismissToken = 0
     private var offsetObs: NSKeyValueObservation?
     private var pinnedOffset: CGPoint?
+    private var snapshot: UIView?
     init(webView: WKWebView) { self.webView = webView; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidLoad() {
@@ -537,6 +538,7 @@ final class WebViewController: UIViewController {
         dismissAnimator?.stopAnimation(true)
         dismissAnimator = nil
         offsetObs = nil; pinnedOffset = nil
+        snapshot?.removeFromSuperview(); snapshot = nil
         webView.transform = .identity
     }
     @objc private func keyboardWillHide(_ n: Notification) {
@@ -550,10 +552,22 @@ final class WebViewController: UIViewController {
         dismissToken += 1
         let token = dismissToken
         dismissAnimator?.stopAnimation(true); dismissAnimator = nil
+        let t0 = CACurrentMediaTime()
+        NSLog("[kb] willHide t=%.3f overlap=%.1f", t0, overlap)
         logState("willHide")
-        // One-shot: composer drops to full-height bottom; shifting the
-        // whole web view up by the overlap keeps it visually in place.
-        webView.transform = CGAffineTransform(translationX: 0, y: -overlap)
+        // 0.5.8: applying translateY before the page reflowed to full
+        // height made content jump up then drop ~100pt. Cover the web
+        // view with a snapshot at its current position first; underneath
+        // it the page reflows unseen. Only once two rAFs confirm the
+        // reflow do we swap snapshot -> transform in the same frame.
+        webView.transform = .identity
+        snapshot?.removeFromSuperview()
+        if let snap = webView.snapshotView(afterScreenUpdates: false) {
+            snap.frame = webView.frame
+            snap.isUserInteractionEnabled = false
+            view.addSubview(snap)
+            snapshot = snap
+        } else { snapshot = nil }
         // WKWebView's own keyboard pan would stack a second displacement:
         // pin scrollView.contentOffset for the dismiss duration.
         pinnedOffset = webView.scrollView.contentOffset
@@ -565,7 +579,16 @@ final class WebViewController: UIViewController {
         let start: () -> Void = { [weak self] in
             guard let self, !started, token == self.dismissToken else { return }
             started = true
+            let t1 = CACurrentMediaTime()
+            NSLog("[kb] reflowed t=%.3f reflowMs=%.1f", t1, (t1 - t0) * 1000)
             self.logState("reflowed")
+            // Same frame: drop the snapshot, shift the (now reflowed)
+            // web view up by the overlap so the composer is back where
+            // the snapshot showed it, then animate down with keyboard.
+            self.snapshot?.removeFromSuperview(); self.snapshot = nil
+            self.webView.transform = CGAffineTransform(translationX: 0, y: -overlap)
+            NSLog("[kb] animStart t=%.3f sinceWillHideMs=%.1f",
+                  CACurrentMediaTime(), (CACurrentMediaTime() - t0) * 1000)
             let timing = UICubicTimingParameters(
                 controlPoint1: CGPoint(x: 0.38, y: 0.7),
                 controlPoint2: CGPoint(x: 0.125, y: 1.0))
