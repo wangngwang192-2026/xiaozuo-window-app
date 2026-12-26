@@ -9,61 +9,9 @@ struct XiaozuoWindowApp: App {
     }
 }
 
-// MARK: - Window model
-enum WinKind: String, CaseIterable { case chat, browser }
-
-struct WinState: Identifiable {
-    let kind: WinKind
-    var id: WinKind { kind }
-    var open = true
-    var minimized = false
-    var fullscreen = false
-    var offset: CGSize
-    var size: CGSize
-    var z: Double
-}
-
+// MARK: - App model
 final class DesktopModel: ObservableObject {
-    // Default: single chat window below the desktop-top avatar.
-    // Browser starts closed; dock opens it as a floating window.
-    @Published var windows: [WinState] = [
-        WinState(kind: .chat,    offset: CGSize(width: 0, height: 60), size: CGSize(width: 360, height: 520), z: 3),
-        WinState(kind: .browser, open: false, offset: CGSize(width: -20, height: 60), size: CGSize(width: 320, height: 380), z: 1),
-    ]
-    private var laidOut = false
-    func layoutDefault(_ screen: CGSize) {
-        guard !laidOut, screen.width > 0 else { return }
-        laidOut = true
-        if let i = windows.firstIndex(where: { $0.kind == .chat }) {
-            // Reserve top for the desktop avatar (outside the window) and
-            // bottom blank space for the dock.
-            let topReserve: CGFloat = 228, dockReserve: CGFloat = 72
-            let h = max(320, screen.height - topReserve - dockReserve)
-            windows[i].size = CGSize(width: screen.width - 16, height: h)
-            windows[i].offset = CGSize(width: 0,
-                height: topReserve + h / 2 - screen.height / 2)
-        }
-    }
     @Published var account = 0
-    @Published var avatarState = "idle"
-    private var zTop = 3.0
-    func focus(_ k: WinKind) {
-        guard let i = windows.firstIndex(where: { $0.kind == k }) else { return }
-        if windows[i].open && !windows[i].minimized && windows[i].z == zTop { return }
-        zTop += 1
-        windows[i].z = zTop; windows[i].open = true; windows[i].minimized = false
-    }
-    func commit(_ k: WinKind, offset: CGSize? = nil, size: CGSize? = nil) {
-        guard let i = windows.firstIndex(where: { $0.kind == k }) else { return }
-        if let offset { windows[i].offset = offset }
-        if let size { windows[i].size = size }
-    }
-    func setFlag(_ k: WinKind, minimized: Bool? = nil, fullscreen: Bool? = nil, open: Bool? = nil) {
-        guard let i = windows.firstIndex(where: { $0.kind == k }) else { return }
-        if let minimized { windows[i].minimized = minimized }
-        if let fullscreen { windows[i].fullscreen = fullscreen }
-        if let open { windows[i].open = open }
-    }
 }
 
 // MARK: - Avatar: realtime sync from the logged-in muse.ai account.
@@ -404,8 +352,9 @@ final class AvatarPlayer: ObservableObject {
 
 struct AvatarVideoView: UIViewRepresentable {
     let player: AVPlayer
-    func makeUIView(context: Context) -> PlayerUIView { let v = PlayerUIView(); v.backgroundColor = .clear; v.isOpaque = false; v.playerLayer.player = player; v.playerLayer.videoGravity = .resizeAspectFill; v.playerLayer.backgroundColor = UIColor.clear.cgColor; return v }
-    func updateUIView(_ v: PlayerUIView, context: Context) {}
+    var gravity: AVLayerVideoGravity = .resizeAspectFill
+    func makeUIView(context: Context) -> PlayerUIView { let v = PlayerUIView(); v.backgroundColor = .clear; v.isOpaque = false; v.playerLayer.player = player; v.playerLayer.videoGravity = gravity; v.playerLayer.backgroundColor = UIColor.clear.cgColor; return v }
+    func updateUIView(_ v: PlayerUIView, context: Context) { v.playerLayer.videoGravity = gravity }
 }
 final class PlayerUIView: UIView {
     override class var layerClass: AnyClass { AVPlayerLayer.self }
@@ -457,6 +406,55 @@ struct IsolatedWebView: UIViewControllerRepresentable {
             }
             """
             cfg.userContentController.addUserScript(WKUserScript(source: hook, injectionTime: .atDocumentStart, forMainFrameOnly: true))
+            let hideTop = """
+            (function () {
+              if (window.__xzHideTop) return; window.__xzHideTop = true;
+              var css = '[data-hatch-avatar-host],[data-hatch-media-owner="avatar-layer"],'
+                + '[data-hatch-avatar-media-static],[class*="hatch-avatar"]'
+                + '{opacity:0 !important;pointer-events:none !important;}';
+              var sels = ['[data-hatch-avatar-host] video', '[data-hatch-avatar-host] img',
+                '[data-hatch-avatar-media-static] video', '[data-hatch-avatar-media-static] img',
+                '[class*="hatch-avatar"] video', '[class*="hatch-avatar"] img'];
+              var apply = function () { try {
+                if (!document.getElementById('xz-hide-style')) {
+                  var st = document.createElement('style');
+                  st.id = 'xz-hide-style'; st.textContent = css;
+                  (document.head || document.documentElement).appendChild(st);
+                }
+                // Name card: short text sibling next to the avatar inside a
+                // small top pill. Never touch anything containing a button
+                // (web menu / phone / gift stay usable).
+                for (var i = 0; i < sels.length; i++) {
+                  var els = document.querySelectorAll(sels[i]);
+                  for (var j = 0; j < els.length; j++) {
+                    var el = els[j], r = el.getBoundingClientRect();
+                    if (r.top > 180 || r.width === 0) continue;
+                    var node = el;
+                    for (var d = 0; node && d < 4; d++, node = node.parentElement) {
+                      if (d === 0) continue;
+                      var nr = node.getBoundingClientRect();
+                      if (nr.height > 140 || nr.width > 320 || nr.top > 180) continue;
+                      var kids = node.querySelectorAll(':scope > *');
+                      for (var k = 0; k < kids.length; k++) {
+                        var kid = kids[k];
+                        if (kid.contains(el) || kid.tagName === 'BUTTON') continue;
+                        if (kid.querySelector('video,img,button')) continue;
+                        var t = (kid.textContent || '').replace(/\\s+/g, ' ').trim();
+                        var kr = kid.getBoundingClientRect();
+                        if (t.length >= 1 && t.length <= 30 && kr.height <= 80 && kr.top <= 180) {
+                          kid.style.opacity = '0';
+                          kid.style.pointerEvents = 'none';
+                        }
+                      }
+                    }
+                  }
+                }
+              } catch (_) {} };
+              apply();
+              setInterval(apply, 2000);
+            })();
+            """
+            cfg.userContentController.addUserScript(WKUserScript(source: hideTop, injectionTime: .atDocumentEnd, forMainFrameOnly: true))
         }
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
@@ -789,64 +787,89 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Desktop
+// MARK: - Immersive shell
+// Chat web view fills the whole screen at a constant size (keyboard
+// handling in WebViewController assumes that and is untouched). The
+// synced avatar floats over the top ~40% with a gradient into the chat
+// background; it never intercepts touches. Keyboard up: avatar shrinks
+// to a small circle at the top, animated with the keyboard's own
+// duration/curve from the notification. Account / browser / update /
+// diagnostics live in one frosted menu button below the web page's own
+// top-right buttons so nothing of the page's is covered.
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
+    @State private var keyboardUp = false
+    @State private var displayName = "小左"
+    @State private var browserMounted = false
+    @State private var browserShown = false
 
-    var avatarSize: CGFloat { 168 }
+    private let bg = Color(red: 0.05, green: 0.05, blue: 0.06)
+    private let chatBg = Color(red: 0.09, green: 0.09, blue: 0.10)
 
     var body: some View {
         GeometryReader { geo in
-            ZStack {
-                LinearGradient(colors: [Color(red: 0.05, green: 0.06, blue: 0.16),
-                                        Color(red: 0.16, green: 0.08, blue: 0.30)],
-                               startPoint: .topLeading, endPoint: .bottomTrailing)
+            ZStack(alignment: .top) {
+                bg.ignoresSafeArea()
+
+                // Chat page, full screen to the bottom edge. Only the
+                // page's own icon row remains; no app bottom bar.
+                ChatWebViews(account: model.account)
                     .ignoresSafeArea()
 
-                // Native avatar lives on the desktop, outside any window, top center.
-                VStack(spacing: 8) {
-                    ZStack {
-                        if let poster = avatar.poster {
-                            Image(uiImage: poster).resizable().scaledToFill()
-                        }
-                        if avatar.hasVideo && avatar.videoReady {
-                            AvatarVideoView(player: avatar.player)
-                        }
-                    }
-                    .frame(width: avatarSize, height: avatarSize)
-                    .clipShape(Circle())
-                    .overlay(Circle().stroke(
-                        model.avatarState == "listen" ? Color.cyan
-                        : model.avatarState == "speak" ? Color.orange
-                        : Color.white.opacity(0.8), lineWidth: 2))
-                    .onTapGesture {
-                        withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.focus(.chat) }
-                    }
-                    HStack(spacing: 8) {
-                        stateButton("待机", "idle"); stateButton("倾听", "listen"); stateButton("说话", "speak")
-                    }
-                    Text(avatar.diag).font(.system(size: 10)).foregroundColor(.white.opacity(0.75)).lineLimit(2).multilineTextAlignment(.center).padding(.horizontal, 24)
-                    Spacer()
-                }
-                .padding(.top, 6)
-                .zIndex(0)
+                avatarOverlay(geo: geo)
 
-                // Windows stay mounted even when closed/minimized so their
-                // WKWebViews (and login sessions / loaded pages) survive;
-                // reopening is instant instead of a full reload.
-                ForEach(model.windows) { win in
-                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size)
-                        .zIndex(win.z)
-                        .opacity(win.open && !win.minimized ? 1 : 0)
-                        .allowsHitTesting(win.open && !win.minimized)
+                // Browser, mounted once and kept alive like the chats.
+                if browserMounted {
+                    ZStack(alignment: .top) {
+                        bg.ignoresSafeArea()
+                        IsolatedWebView(url: URL(string: "https://www.baidu.com")!, storeID: nil)
+                            .padding(.top, 48)
+                            .ignoresSafeArea(.container, edges: .bottom)
+                        HStack {
+                            Button {
+                                withAnimation(.easeOut(duration: 0.25)) { browserShown = false }
+                            } label: {
+                                Label("返回聊天", systemImage: "chevron.left")
+                                    .font(.subheadline)
+                                    .padding(.horizontal, 12).padding(.vertical, 7)
+                                    .background(.ultraThinMaterial, in: Capsule())
+                            }
+                            Spacer()
+                            Text("浏览器").font(.subheadline.bold()).foregroundColor(.white)
+                            Spacer()
+                            Color.clear.frame(width: 92, height: 1)
+                        }
+                        .padding(.horizontal, 12)
+                        .padding(.top, 6)
+                    }
+                    .opacity(browserShown ? 1 : 0)
+                    .allowsHitTesting(browserShown)
                 }
 
-                VStack { Spacer(); taskbar }
+                // One frosted menu button, below the page's own
+                // top-right buttons (phone / gift) so it covers nothing.
+                if !browserShown {
+                    HStack {
+                        Spacer()
+                        menuButton
+                    }
+                    .padding(.trailing, 12)
+                    .padding(.top, 58)
+                }
             }
-            .onAppear { model.layoutDefault(geo.size); avatar.setAccount(model.account) }
-            .onChange(of: model.account) { _, new in avatar.setAccount(new) }
+            .onAppear { avatar.setAccount(model.account) }
+            .onChange(of: model.account) { _, new in displayName = new == 0 ? "小左" : ""; avatar.setAccount(new) }
+            .task(id: model.account) { await nameLoop() }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIResponder.keyboardWillShowNotification)) { n in
+                animateKeyboard(n, up: true)
+            }
+            .onReceive(NotificationCenter.default.publisher(
+                for: UIResponder.keyboardWillHideNotification)) { n in
+                animateKeyboard(n, up: false)
+            }
         }
         // Keyboard avoidance lives in WebViewController (full-height web
         // view + dismiss transform); SwiftUI safe area stays put.
@@ -864,185 +887,153 @@ struct DesktopView: View {
         .sheet(item: $updater.shareItem) { item in ShareSheet(url: item.url) }
     }
 
-
-    var taskbar: some View {
-        HStack(spacing: 22) {
-            taskButton("message.fill", "聊天", .chat)
-            taskButton("globe", "浏览器", .browser)
-            Button { updater.check() } label: {
-                VStack(spacing: 2) {
-                    Image(systemName: "arrow.down.circle").font(.system(size: 20))
-                    Text(updater.progress != nil ? "下载\(Int((updater.progress ?? 0) * 100))%"
-                         : updater.busy ? "检查中" : "更新").font(.caption2)
-                }.foregroundColor(.white.opacity(0.85))
-            }.disabled(updater.busy)
-        }
-        .padding(.horizontal, 22).padding(.vertical, 6)
-        .background(Color.white.opacity(0.14), in: RoundedRectangle(cornerRadius: 24))
-        .padding(.bottom, 2)
-    }
-
-    func taskButton(_ icon: String, _ label: String, _ kind: WinKind) -> some View {
-        Button {
-            withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.focus(kind) }
-        } label: {
-            VStack(spacing: 2) {
-                Image(systemName: icon).font(.system(size: 20))
-                Text(label).font(.caption2)
-            }.foregroundColor(.white)
+    private func animateKeyboard(_ n: Notification, up: Bool) {
+        let duration = (n.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: max(duration, 0.05))) {
+            keyboardUp = up
         }
     }
 
-    func stateButton(_ label: String, _ state: String) -> some View {
-        Button(label) { model.avatarState = state; avatar.play(state) }
-            .font(.caption).padding(.horizontal, 12).padding(.vertical, 5)
-            .background(model.avatarState == state ? Color.accentColor : Color.white.opacity(0.22),
-                        in: Capsule())
-            .foregroundColor(.white)
-    }
-}
-
-// MARK: - Window content, isolated from drag updates via Equatable.
-// Drag state lives in WindowView @State only, so content (WKWebView / video)
-// is never re-laid-out or redrawn per drag frame.
-struct WindowContent: View, Equatable {
-    let kind: WinKind
-    let account: Int
-    let avatarState: String
-    let avatar: AvatarPlayer
-    let onState: (String) -> Void
-    static func == (a: WindowContent, b: WindowContent) -> Bool {
-        a.kind == b.kind && a.account == b.account && a.avatarState == b.avatarState
-    }
-    var body: some View {
-        switch kind {
-        case .chat:
-            ChatWebViews(account: account)
-        case .browser:
-            IsolatedWebView(url: URL(string: "https://www.baidu.com")!, storeID: nil)
-        }
-    }
-}
-
-// MARK: - One window. Drag/resize mutate local @State transforms only;
-// the shared model is written once on gesture end, so no whole-tree redraw per frame.
-struct WindowView: View {
-    let win: WinState
-    @ObservedObject var model: DesktopModel
-    @ObservedObject var avatar: AvatarPlayer
-    let screen: CGSize
-    var dispSize: CGSize { effSize }
-    var dispOffset: CGSize { effOffset }
-    @State var dragTranslation = CGSize.zero
-    @State var resizeTranslation = CGSize.zero
-    @State var dragging = false
-    // Local base geometry: effective frame derives from these, NOT win.offset/size,
-    // so the model write on gesture-end can never double-apply the translation.
-    @State var baseOffset: CGSize? = nil
-    @State var baseSize: CGSize? = nil
-
-    var title: String { win.kind == .chat ? "小左 · 聊天" : "浏览器" }
-    var effSize: CGSize {
-        if win.fullscreen { return CGSize(width: screen.width - 8, height: screen.height - 110) }
-        let b = baseSize ?? win.size
-        return CGSize(width: max(220, b.width + resizeTranslation.width),
-                      height: max(200, b.height + resizeTranslation.height))
-    }
-    var effOffset: CGSize {
-        if win.fullscreen { return CGSize(width: 0, height: -28) }
-        let b = baseOffset ?? win.offset
-        return CGSize(width: b.width + dragTranslation.width,
-                      height: b.height + dragTranslation.height)
-    }
-
-    var body: some View {
-        VStack(spacing: 0) {
-            titleBar
-            ZStack(alignment: .top) {
-                Color(red: 0.09, green: 0.09, blue: 0.10)
-                WindowContent(kind: win.kind, account: model.account,
-                              avatarState: model.avatarState, avatar: avatar) { state in
-                    model.avatarState = state; avatar.play(state)
+    // Big avatar over the top ~40% (person complete, head never cropped:
+    // aspect-fit), gradient melting into the chat background, name at
+    // its bottom. Keyboard up: small circle at the top instead.
+    @ViewBuilder
+    private func avatarOverlay(geo: GeometryProxy) -> some View {
+        let bigH = (geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom) * 0.40
+        let w: CGFloat = keyboardUp ? 56 : geo.size.width
+        let h: CGFloat = keyboardUp ? 56 : bigH
+        ZStack(alignment: .bottom) {
+            bg.frame(width: w, height: h)
+            ZStack {
+                if let poster = avatar.poster {
+                    Image(uiImage: poster)
+                        .resizable()
+                        .aspectRatio(contentMode: keyboardUp ? .fill : .fit)
                 }
-                .equatable()
-                .frame(width: effSize.width, height: max(120, effSize.height - 42))
+                if avatar.hasVideo && avatar.videoReady {
+                    AvatarVideoView(player: avatar.player,
+                                    gravity: keyboardUp ? .resizeAspectFill : .resizeAspect)
+                }
             }
-            .frame(width: effSize.width, height: max(120, effSize.height - 42))
+            .frame(width: w, height: h)
             .clipped()
+            // Gradient into the chat background (expanded state only).
+            LinearGradient(colors: [.clear, chatBg],
+                           startPoint: .center, endPoint: .bottom)
+                .frame(width: w, height: h)
+                .opacity(keyboardUp ? 0 : 1)
+            Text(displayName)
+                .font(.headline)
+                .foregroundColor(.white)
+                .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
+                .padding(.bottom, 10)
+                .opacity(keyboardUp ? 0 : 1)
         }
-        .frame(width: dispSize.width, height: dispSize.height)
-        .background(Color(.systemBackground))
-        .clipShape(RoundedRectangle(cornerRadius: 18))
-        .overlay(RoundedRectangle(cornerRadius: 18).stroke(Color.black.opacity(0.12), lineWidth: 1))
-        // Small fixed shadow only; large blur radius + clip was an offscreen-render cost while moving.
-        .shadow(color: .black.opacity(0.25), radius: 6, x: 0, y: 3)
-        .overlay(alignment: .bottomTrailing) { resizeHandle }
-        .offset(dispOffset)
-        // Sync local base when geometry changes externally (default layout etc.),
-        // never while dragging, so position stays continuous.
-        .onChange(of: win.offset) { _, new in if !dragging { baseOffset = new } }
-        .onChange(of: win.size) { _, new in if resizeTranslation == .zero { baseSize = new } }
-        .simultaneousGesture(TapGesture().onEnded { model.focus(win.kind) })
+        .frame(width: w, height: h)
+        .clipShape(RoundedRectangle(cornerRadius: keyboardUp ? 28 : 0))
+        .padding(.top, keyboardUp ? 2 : 0)
+        .allowsHitTesting(false)
     }
 
-    var titleBar: some View {
-        HStack(spacing: 10) {
-            Text(title).font(.subheadline.bold()).lineLimit(1)
-            if win.kind == .chat {
-                Picker("", selection: $model.account) {
-                    Text("号1").tag(0); Text("号2").tag(1); Text("号3").tag(2)
-                }.pickerStyle(.segmented).frame(width: 150)
-            }
-            Spacer()
-            Button { withAnimation(.spring(response: 0.42, dampingFraction: 0.82)) { model.setFlag(win.kind, minimized: true) } } label: {
-                Image(systemName: "minus.circle.fill").foregroundColor(.orange)
-            }
-            Button { withAnimation(.spring(response: 0.45, dampingFraction: 0.85)) { model.setFlag(win.kind, fullscreen: !win.fullscreen) } } label: {
-                Image(systemName: win.fullscreen ? "arrow.down.right.and.arrow.up.left.circle.fill"
-                                                  : "arrow.up.left.and.arrow.down.right.circle.fill").foregroundColor(.green)
-            }
-            Button { withAnimation(.spring(response: 0.4, dampingFraction: 0.85)) { model.setFlag(win.kind, open: false) } } label: {
-                Image(systemName: "xmark.circle.fill").foregroundColor(.red)
-            }
-        }
-        .padding(.horizontal, 12).frame(height: 42)
-        .background(Color(.secondarySystemBackground))
-        .contentShape(Rectangle())
-        .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-            .onChanged { v in
-                if !dragging { dragging = true; if baseOffset == nil { baseOffset = win.offset }; model.focus(win.kind) }
-                dragTranslation = v.translation   // local transform only, no model write, no layout
-            }
-            .onEnded { v in
-                let b = baseOffset ?? win.offset
-                let final = CGSize(width: b.width + v.translation.width,
-                                   height: b.height + v.translation.height)
-                baseOffset = final          // fold into local base first...
-                dragTranslation = .zero     // ...then clear translation (same position, no jump)
-                dragging = false
-                model.commit(win.kind, offset: final)
-            })
-    }
-
-    var resizeHandle: some View {
-        Image(systemName: "arrow.up.left.and.arrow.down.right")
-            .font(.system(size: 12)).foregroundColor(.secondary)
-            .frame(width: 34, height: 34)
-            .contentShape(Rectangle())
-            .gesture(DragGesture(minimumDistance: 0, coordinateSpace: .global)
-                .onChanged { v in
-                    if baseSize == nil { baseSize = win.size }
-                    resizeTranslation = v.translation
+    private var menuButton: some View {
+        Menu {
+            Section("账号") {
+                ForEach(0..<3, id: \.self) { i in
+                    Button {
+                        model.account = i
+                    } label: {
+                        if model.account == i {
+                            Label("号\(i + 1)", systemImage: "checkmark")
+                        } else {
+                            Text("号\(i + 1)")
+                        }
+                    }
                 }
-                .onEnded { v in
-                    let b = baseSize ?? win.size
-                    let final = CGSize(width: max(220, b.width + v.translation.width),
-                                       height: max(200, b.height + v.translation.height))
-                    baseSize = final
-                    resizeTranslation = .zero
-                    model.commit(win.kind, size: final)
-                })
+            }
+            Button {
+                browserMounted = true
+                withAnimation(.easeOut(duration: 0.25)) { browserShown = true }
+            } label: {
+                Label("浏览器", systemImage: "globe")
+            }
+            Button {
+                updater.check()
+            } label: {
+                Label(updater.progress != nil ? "下载\(Int((updater.progress ?? 0) * 100))%"
+                      : updater.busy ? "检查中" : "更新",
+                      systemImage: "arrow.down.circle")
+            }
+            .disabled(updater.busy)
+            Divider()
+            Button {
+                UIPasteboard.general.string = avatar.diag
+            } label: {
+                Label("诊断：\(avatar.diag)", systemImage: "info.circle")
+            }
+        } label: {
+            Image(systemName: "ellipsis")
+                .font(.system(size: 17, weight: .semibold))
+                .foregroundColor(.white)
+                .frame(width: 40, height: 40)
+                .background(.ultraThinMaterial, in: Circle())
+        }
     }
+
+    // Display name for the big avatar's bottom label, read from the page
+    // (short text next to the web avatar, else the page title). Separate
+    // from the avatar probe; capture/sync logic is untouched.
+    private func nameLoop() async {
+        while !Task.isCancelled {
+            if let wv = ChatWebRegistry.shared.webView(model.account),
+               let r = try? await wv.callAsyncJavaScript(
+                    Self.nameJS, arguments: [:], in: nil, contentWorld: .page),
+               let name = r as? String, !name.isEmpty {
+                displayName = name
+            }
+            try? await Task.sleep(nanoseconds: 15_000_000_000)
+        }
+    }
+
+    private static let nameJS = """
+    const bad = ['Meta','Hark','Muse','Home','Chat','Settings','Profile','Account','User','Avatar','Loading','Unknown','New Chat','设置','通用'];
+    const clean = (v) => {
+      if (typeof v !== 'string') return '';
+      const t = v.replace(/\\s+/g, ' ').trim();
+      if (t.length < 1 || t.length > 24) return '';
+      if (bad.includes(t) || t.includes('@')) return '';
+      if (/^https?:/i.test(t) || /^\\d+$/.test(t)) return '';
+      return t;
+    };
+    const sels = [
+      '[data-hatch-avatar-host] video', '[data-hatch-avatar-host] img',
+      '[data-hatch-avatar-media-static] video', '[data-hatch-avatar-media-static] img',
+      '[class*="hatch-avatar"] video', '[class*="hatch-avatar"] img'
+    ];
+    for (const sel of sels) {
+      for (const el of document.querySelectorAll(sel)) {
+        const r = el.getBoundingClientRect();
+        if (r.top > 180 || r.width === 0) continue;
+        let node = el;
+        for (let d = 0; node && d < 4; d++, node = node.parentElement) {
+          if (d === 0) continue;
+          const nr = node.getBoundingClientRect();
+          if (nr.height > 140 || nr.width > 320) continue;
+          for (const kid of node.querySelectorAll(':scope > *')) {
+            if (kid.contains(el) || kid.tagName === 'BUTTON') continue;
+            if (kid.querySelector('video,img,button')) continue;
+            const v = clean(kid.textContent || '');
+            if (v && !/[。！？.!?，,；;：:]/.test(v)) return v;
+          }
+        }
+      }
+    }
+    if (document.title) {
+      const parts = document.title.split(/[·|—–-]/).map(x => clean(x)).filter(Boolean);
+      const cand = parts.find(x => !/^Muse$/i.test(x));
+      if (cand) return cand;
+    }
+    return '';
+    """
 }
 
 // MARK: - Three resident chat webviews (one isolated store per account).
