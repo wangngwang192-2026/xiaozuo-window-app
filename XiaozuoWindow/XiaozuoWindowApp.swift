@@ -371,6 +371,12 @@ struct IsolatedWebView: UIViewControllerRepresentable {
         let accountIndex: Int?
         init(accountIndex: Int?) { self.accountIndex = accountIndex }
         func webView(_ w: WKWebView, didFinish n: WKNavigation!) {
+            let top = w.safeAreaInsets.top
+            if top > 0 {
+                w.evaluateJavaScript(
+                    "window.__xzSafeTop=\(top);window.__xzApplyTop&&window.__xzApplyTop()",
+                    completionHandler: nil)
+            }
             if let a = accountIndex { ChatWebRegistry.shared.onPageLoaded?(a) }
         }
     }
@@ -417,7 +423,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                 // too, while leaving the message list itself scrollable.
                 // Near-black page base matches the avatar video's black
                 // so the status-bar strip is not a grey slab.
-                + 'html,body{background:#050506 !important;overscroll-behavior:none !important;}'
+                + 'html,body{background:#17171a !important;overscroll-behavior:none !important;}'
                 + '*{overscroll-behavior:none !important;}';
               var sels = ['[data-hatch-avatar-host] video', '[data-hatch-avatar-host] img',
                 '[data-hatch-avatar-media-static] video', '[data-hatch-avatar-media-static] img',
@@ -463,15 +469,23 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                 // The native avatar overlay has feathered transparent
                 // windows over these slots, so the real web buttons show
                 // through and stay clickable (overlay ignores touches).
-                var safeTop = 59;
-                try {
-                  var probe = document.createElement('div');
-                  probe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;'
-                    + 'padding-top:env(safe-area-inset-top);visibility:hidden;pointer-events:none;';
-                  document.documentElement.appendChild(probe);
-                  safeTop = parseFloat(getComputedStyle(probe).paddingTop) || 59;
-                  probe.remove();
-                } catch (_) {}
+                // env(safe-area-inset-top) is 0 in WKWebView unless the
+                // page opts into viewport-fit=cover, which dropped the
+                // menu button behind the status-bar clock. Native side
+                // injects the real inset as __xzSafeTop; fall back to
+                // env(), then to the Dynamic Island inset on tall phones.
+                var safeTop = window.__xzSafeTop || 0;
+                if (!safeTop) {
+                  try {
+                    var probe = document.createElement('div');
+                    probe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;'
+                      + 'padding-top:env(safe-area-inset-top);visibility:hidden;pointer-events:none;';
+                    document.documentElement.appendChild(probe);
+                    safeTop = parseFloat(getComputedStyle(probe).paddingTop) || 0;
+                    probe.remove();
+                  } catch (_) {}
+                }
+                if (safeTop < 40) safeTop = window.innerHeight > 700 ? 59 : 20;
                 var targetY = safeTop + 26;
                 var controls = document.querySelectorAll('button,[role="button"],a');
                 for (var c = 0; c < controls.length; c++) {
@@ -488,7 +502,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                   if (btn.querySelector('video,img')) continue;
                   var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
                   if (bt.length > 2) continue;
-                  var dx = base[0] > window.innerWidth / 2 ? -52 : 0;
+                  var dx = base[0] > window.innerWidth / 2 ? -52 : (36 - base[0]);
                   var dy = targetY - base[1];
                   btn.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
                   btn.style.zIndex = '2147483000';
@@ -496,7 +510,11 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                   btn.style.visibility = 'visible';
                   btn.style.pointerEvents = 'auto';
                 }
+                if (window.__xzPadExtra !== undefined && window.__xzSetPad) {
+                  window.__xzSetPad(window.__xzPadExtra, 0);
+                }
               } catch (_) {} };
+              window.__xzApplyTop = apply;
               apply();
               setInterval(apply, 2000);
             })();
@@ -527,8 +545,11 @@ struct IsolatedWebView: UIViewControllerRepresentable {
         wv.isOpaque = true
         // Near-black to match the avatar video's own black background;
         // the avatar gradient melts into the chat background below.
+        // One base color for window / root / web container / page CSS
+        // (#17171a): keyboard rounded corners and the strip exposed
+        // under the dismiss transform show this, never black.
         let bg: UIColor = accountIndex != nil
-            ? UIColor(red: 0.02, green: 0.02, blue: 0.025, alpha: 1) : .white
+            ? UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1) : .white
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
         wv.load(URLRequest(url: url))
@@ -573,6 +594,12 @@ final class WebViewController: UIViewController {
         super.init(nibName: nil, bundle: nil)
     }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewWillAppear(_ animated: Bool) {
+        super.viewWillAppear(animated)
+        // Keyboard rounded corners reveal the app window behind them;
+        // it must carry the page base color, not default black.
+        if lockOuterScroll { view.window?.backgroundColor = webView.backgroundColor }
+    }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = webView.backgroundColor
@@ -609,6 +636,17 @@ final class WebViewController: UIViewController {
                        name: UIResponder.keyboardWillShowNotification, object: nil)
         nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
                        name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+    private var lastSafeTop: CGFloat = 0
+    override func viewDidLayoutSubviews() {
+        super.viewDidLayoutSubviews()
+        let top = view.safeAreaInsets.top
+        if lockOuterScroll, top > 0, abs(top - lastSafeTop) > 0.5 {
+            lastSafeTop = top
+            webView.evaluateJavaScript(
+                "window.__xzSafeTop=\(top);window.__xzApplyTop&&window.__xzApplyTop()",
+                completionHandler: nil)
+        }
     }
     deinit { NotificationCenter.default.removeObserver(self) }
 
@@ -882,12 +920,12 @@ struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
-    @State private var keyboardUp = false
+    @State private var avatarProgress: CGFloat = 0  // 0 big, 1 small circle
     @State private var displayName = "小左"
     @State private var browserMounted = false
     @State private var browserShown = false
 
-    private let bg = Color(red: 0.02, green: 0.02, blue: 0.025)
+    private let bg = Color(red: 0.09, green: 0.09, blue: 0.10)
     private let chatBg = Color(red: 0.09, green: 0.09, blue: 0.10)
 
     var body: some View {
@@ -943,8 +981,16 @@ struct DesktopView: View {
                     .padding(.top, 6)
                 }
             }
-            .onAppear { avatar.setAccount(model.account) }
-            .onChange(of: model.account) { _, new in displayName = new == 0 ? "小左" : ""; avatar.setAccount(new) }
+            .onAppear {
+                avatar.setAccount(model.account)
+                for scene in UIApplication.shared.connectedScenes {
+                    (scene as? UIWindowScene)?.windows.forEach {
+                        $0.backgroundColor = UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1)
+                    }
+                }
+                setChatTopPad(big: true, duration: 0)
+            }
+            .onChange(of: model.account) { _, new in displayName = new == 0 ? "小左" : ""; avatar.setAccount(new); setChatTopPad(big: avatarProgress < 0.5, duration: 0) }
             .task(id: model.account) { await nameLoop() }
             .onReceive(NotificationCenter.default.publisher(
                 for: UIResponder.keyboardWillShowNotification)) { n in
@@ -973,9 +1019,49 @@ struct DesktopView: View {
 
     private func animateKeyboard(_ n: Notification, up: Bool) {
         let duration = (n.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        // Same duration/curve as the keyboard; re-targeting mid-flight
+        // (rapid open/close) animates from the current interpolated
+        // value, so the avatar never sticks between states.
         withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: max(duration, 0.05))) {
-            keyboardUp = up
+            avatarProgress = up ? 1 : 0
         }
+        setChatTopPad(big: !up, duration: duration)
+    }
+
+    // Chat message list top whitespace follows the avatar height with
+    // the keyboard's duration/curve, so messages are never under the
+    // expanding avatar (the ghosting) and never jump when it shrinks.
+    private func setChatTopPad(big: Bool, duration: Double) {
+        guard let wv = ChatWebRegistry.shared.webView(model.account) else { return }
+        let bigH = UIScreen.main.bounds.height * 0.40
+        let extra = big ? max(0, bigH - 59 - 52) : 0
+        let ms = Int(max(duration, 0) * 1000)
+        wv.evaluateJavaScript("""
+        window.__xzPadExtra = \(Int(extra));
+        window.__xzSetPad = function(extra, ms) { try {
+          var els = document.querySelectorAll('div,main,section');
+          var best = null, bestScore = 0;
+          for (var i = 0; i < els.length; i++) {
+            var el = els[i], cs = getComputedStyle(el);
+            if (!/(auto|scroll)/.test(cs.overflowY)) continue;
+            if (el.scrollHeight <= el.clientHeight + 40) continue;
+            var r = el.getBoundingClientRect();
+            if (r.width < window.innerWidth * 0.7 || r.height < window.innerHeight * 0.3) continue;
+            var score = el.clientHeight * el.clientWidth;
+            if (score > bestScore) { bestScore = score; best = el; }
+          }
+          if (!best) return;
+          window.__xzPadEl = best;
+          if (best.dataset.xzPadBase === undefined) {
+            best.dataset.xzPadBase = parseFloat(getComputedStyle(best).paddingTop) || 0;
+          }
+          var target = parseFloat(best.dataset.xzPadBase) + extra;
+          if (ms === 0 && Math.abs((parseFloat(best.style.paddingTop) || 0) - target) < 1) return;
+          best.style.transition = 'padding-top ' + ms + 'ms cubic-bezier(0.38,0.7,0.125,1)';
+          best.style.paddingTop = target + 'px';
+        } catch (_) {} };
+        window.__xzSetPad(\(Int(extra)), \(ms));
+        """, completionHandler: nil)
     }
 
     // Big avatar from the very top of the screen, full width, ~40%
@@ -992,11 +1078,18 @@ struct DesktopView: View {
     // circle at the top instead, no mask fades or windows.
     @ViewBuilder
     private func avatarOverlay(geo: GeometryProxy) -> some View {
+        // One view for both states: only position, size and corner
+        // radius interpolate (driven by avatarProgress with the
+        // keyboard's duration/curve). Poster/video keep one constant
+        // aspect-fit, so nothing pops mid-animation.
         let bigH = (geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom) * 0.40
-        let w: CGFloat = keyboardUp ? 56 : geo.size.width
-        let h: CGFloat = keyboardUp ? 56 : bigH
+        let t = avatarProgress
+        let w = geo.size.width + (56 - geo.size.width) * t
+        let h = bigH + (56 - bigH) * t
         ZStack(alignment: .bottom) {
             ZStack(alignment: .top) {
+                // Opaque backing: chat text never shows through the
+                // person; bottom melts into the chat base color.
                 LinearGradient(
                     stops: [.init(color: .black, location: 0),
                             .init(color: .black, location: 0.55),
@@ -1007,11 +1100,11 @@ struct DesktopView: View {
                     if let poster = avatar.poster {
                         Image(uiImage: poster)
                             .resizable()
-                            .aspectRatio(contentMode: keyboardUp ? .fill : .fit)
+                            .aspectRatio(contentMode: .fit)
                     }
                     if avatar.hasVideo && avatar.videoReady {
                         AvatarVideoView(player: avatar.player,
-                                        gravity: keyboardUp ? .resizeAspectFill : .resizeAspect)
+                                        gravity: .resizeAspect)
                     }
                 }
                 .frame(width: w, height: w)
@@ -1019,32 +1112,30 @@ struct DesktopView: View {
             }
             .frame(width: w, height: h, alignment: .top)
             .clipped()
-            .mask(avatarMask(w: w, h: h, safeTop: geo.safeAreaInsets.top))
+            .mask(avatarMask(w: w, h: h, safeTop: geo.safeAreaInsets.top, t: t))
             Text(displayName)
                 .font(.headline)
                 .foregroundColor(.white)
                 .shadow(color: .black.opacity(0.6), radius: 4, y: 1)
                 .padding(.bottom, 10)
-                .opacity(keyboardUp ? 0 : 1)
+                .opacity(1 - t)
         }
         .frame(width: w, height: h)
-        .clipShape(RoundedRectangle(cornerRadius: keyboardUp ? 28 : 0))
-        .padding(.top, keyboardUp ? 2 : 0)
-        // Expanded: start at the physical top edge (no status-bar
-        // strip). Small circle: stay inside the safe area.
-        .offset(y: keyboardUp ? 0 : -geo.safeAreaInsets.top)
+        .clipShape(RoundedRectangle(cornerRadius: 28 * t))
+        .padding(.top, 2 * t)
+        // Expanded: physical top edge. Small: inside the safe area.
+        .offset(y: -geo.safeAreaInsets.top * (1 - t))
         .allowsHitTesting(false)
     }
 
     // Four-edge gradient fade multiplied together, with destination-out
-    // windows over the web top controls. Locations are fractions of
-    // the overlay size so the keyboard shrink animates smoothly; the
-    // small-circle state collapses every fade to zero.
+    // windows over the web top controls. Fade lengths and window
+    // opacity scale with (1 - t) so the shrink/expand is continuous.
     @ViewBuilder
-    private func avatarMask(w: CGFloat, h: CGFloat, safeTop: CGFloat) -> some View {
-        let topFade: CGFloat = keyboardUp ? 0 : 60
-        let sideFade: CGFloat = keyboardUp ? 0 : 30
-        let bottomFade: CGFloat = keyboardUp ? 0 : 100
+    private func avatarMask(w: CGFloat, h: CGFloat, safeTop: CGFloat, t: CGFloat) -> some View {
+        let topFade: CGFloat = 60 * (1 - t)
+        let sideFade: CGFloat = 30 * (1 - t)
+        let bottomFade: CGFloat = 100 * (1 - t)
         ZStack {
             Rectangle()
                 .fill(LinearGradient(
@@ -1060,21 +1151,22 @@ struct DesktopView: View {
                             .init(color: .clear, location: 1)],
                     startPoint: .leading, endPoint: .trailing)))
             // Transparent windows for the web menu (left) and
-            // phone/gift (right, shifted left of the native ellipsis).
+            // phone/gift (right, shifted left of the native ellipsis),
+            // centered on the controls row below the Dynamic Island.
             RoundedRectangle(cornerRadius: 22)
                 .fill(Color.black)
-                .frame(width: 56, height: 44)
-                .blur(radius: 8)
+                .frame(width: 64, height: 52)
+                .blur(radius: 4)
                 .blendMode(.destinationOut)
                 .position(x: 36, y: safeTop + 26)
-                .opacity(keyboardUp ? 0 : 1)
+                .opacity(1 - t)
             RoundedRectangle(cornerRadius: 22)
                 .fill(Color.black)
-                .frame(width: 92, height: 44)
-                .blur(radius: 8)
+                .frame(width: 104, height: 52)
+                .blur(radius: 4)
                 .blendMode(.destinationOut)
-                .position(x: w - 102, y: safeTop + 26)
-                .opacity(keyboardUp ? 0 : 1)
+                .position(x: w - 104, y: safeTop + 26)
+                .opacity(1 - t)
         }
         .frame(width: w, height: h)
         .compositingGroup()
