@@ -461,10 +461,11 @@ struct IsolatedWebView: UIViewControllerRepresentable {
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
         if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
-        // Single keyboard avoidance: WebViewController pins the web view
-        // bottom to keyboardLayoutGuide.topAnchor (system-synced open AND
-        // dismiss animation). No offset / manual resize / JS injection
-        // stacked on top; SwiftUI outer layer ignoresSafeArea(.keyboard).
+        // Keyboard: web view stays full height; the page's own
+        // visualViewport lift handles opening (silky). Dismiss is
+        // animated natively in WebViewController via transform, so no
+        // height constraint follows the keyboard. SwiftUI outer layer
+        // ignoresSafeArea(.keyboard).
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         WKWebView.removeInputAccessoryBar()
         wv.isOpaque = true
@@ -479,25 +480,111 @@ struct IsolatedWebView: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: WebViewController, context: Context) {}
 }
 
-// Hosts the WKWebView; bottom edge follows the system keyboard layout
-// guide so dismiss animates with the keyboard instead of dropping.
+// Hosts the WKWebView at full container height at all times. Opening:
+// the page's visualViewport lift moves the composer (silky, untouched).
+// Dismissing: continuously resizing the web view (0.5.6 guide) made the
+// page reflow asynchronously — composer vanished, landed at the bottom,
+// then flashed back. Instead, on keyboardWillHide the composer is about
+// to drop to the full-height bottom in one step, so shift the whole web
+// view up by the keyboard overlap (composer looks unmoved), wait two
+// animation frames for the page reflow to paint, then animate the
+// transform back to identity with the keyboard's own duration/curve.
 final class WebViewController: UIViewController {
     private let webView: WKWebView
+    private var dismissAnimator: UIViewPropertyAnimator?
+    private var dismissToken = 0
+    private var offsetObs: NSKeyValueObservation?
+    private var pinnedOffset: CGPoint?
     init(webView: WKWebView) { self.webView = webView; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidLoad() {
         super.viewDidLoad()
         view.backgroundColor = webView.backgroundColor
+        view.clipsToBounds = true
         webView.translatesAutoresizingMaskIntoConstraints = false
         view.addSubview(webView)
-        view.keyboardLayoutGuide.usesBottomSafeArea = false
         NSLayoutConstraint.activate([
             webView.topAnchor.constraint(equalTo: view.topAnchor),
             webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
-            webView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
-            webView.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+        let nc = NotificationCenter.default
+        nc.addObserver(self, selector: #selector(keyboardWillShow(_:)),
+                       name: UIResponder.keyboardWillShowNotification, object: nil)
+        nc.addObserver(self, selector: #selector(keyboardWillHide(_:)),
+                       name: UIResponder.keyboardWillHideNotification, object: nil)
+    }
+    deinit { NotificationCenter.default.removeObserver(self) }
+
+    private func containsFirstResponder(_ v: UIView) -> Bool {
+        if v.isFirstResponder { return true }
+        return v.subviews.contains { containsFirstResponder($0) }
+    }
+    private func logState(_ tag: String) {
+        let off = webView.scrollView.contentOffset
+        webView.evaluateJavaScript(
+            "JSON.stringify({h: visualViewport.height, ot: visualViewport.offsetTop})"
+        ) { r, _ in
+            NSLog("[kb] %@ contentOffset=(%.1f,%.1f) visualViewport=%@",
+                  tag, off.x, off.y, String(describing: r))
+        }
+    }
+    @objc private func keyboardWillShow(_ n: Notification) {
+        // Rapid re-open mid-dismiss: cancel and snap back to identity so
+        // the page lift starts from the true position.
+        dismissToken += 1
+        dismissAnimator?.stopAnimation(true)
+        dismissAnimator = nil
+        offsetObs = nil; pinnedOffset = nil
+        webView.transform = .identity
+    }
+    @objc private func keyboardWillHide(_ n: Notification) {
+        guard view.window != nil, containsFirstResponder(webView),
+              let frame = (n.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue)?.cgRectValue
+        else { return }
+        let kbInView = view.convert(frame, from: nil)
+        let overlap = min(max(view.bounds.maxY - kbInView.minY, 0), view.bounds.height)
+        guard overlap > 1 else { return }
+        let duration = (n.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+        dismissToken += 1
+        let token = dismissToken
+        dismissAnimator?.stopAnimation(true); dismissAnimator = nil
+        logState("willHide")
+        // One-shot: composer drops to full-height bottom; shifting the
+        // whole web view up by the overlap keeps it visually in place.
+        webView.transform = CGAffineTransform(translationX: 0, y: -overlap)
+        // WKWebView's own keyboard pan would stack a second displacement:
+        // pin scrollView.contentOffset for the dismiss duration.
+        pinnedOffset = webView.scrollView.contentOffset
+        offsetObs = webView.scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+            guard let self, let pin = self.pinnedOffset, sv.contentOffset != pin else { return }
+            sv.contentOffset = pin
+        }
+        var started = false
+        let start: () -> Void = { [weak self] in
+            guard let self, !started, token == self.dismissToken else { return }
+            started = true
+            self.logState("reflowed")
+            let timing = UICubicTimingParameters(
+                controlPoint1: CGPoint(x: 0.38, y: 0.7),
+                controlPoint2: CGPoint(x: 0.125, y: 1.0))
+            let anim = UIViewPropertyAnimator(duration: max(duration, 0.05), timingParameters: timing)
+            anim.addAnimations { self.webView.transform = .identity }
+            anim.addCompletion { [weak self] _ in
+                guard let self, token == self.dismissToken else { return }
+                self.dismissAnimator = nil
+                self.offsetObs = nil; self.pinnedOffset = nil
+                self.logState("dismissed")
+            }
+            self.dismissAnimator = anim
+            anim.startAnimation()
+        }
+        // Wait for the page reflow to paint (two rAFs), with a fallback.
+        webView.evaluateJavaScript(
+            "new Promise(r => requestAnimationFrame(() => requestAnimationFrame(() => r(1))))"
+        ) { _, _ in DispatchQueue.main.async { start() } }
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.12) { start() }
     }
 }
 
@@ -696,8 +783,8 @@ struct DesktopView: View {
             .onAppear { model.layoutDefault(geo.size); avatar.setAccount(model.account) }
             .onChange(of: model.account) { _, new in avatar.setAccount(new) }
         }
-        // Only keyboard avoidance is WebViewController's
-        // keyboardLayoutGuide constraint; SwiftUI safe area stays put.
+        // Keyboard avoidance lives in WebViewController (full-height web
+        // view + dismiss transform); SwiftUI safe area stays put.
         .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
