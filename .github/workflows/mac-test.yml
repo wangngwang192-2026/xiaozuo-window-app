@@ -1,0 +1,11 @@
+name: mac-test
+on: workflow_dispatch
+jobs:
+  test:
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@v4
+      - run: |
+          sw_vers; xcodebuild -version
+          brew install xcodegen && xcodegen generate
+          xcodebuild build -project XiaozuoWindow.xcodeproj -scheme XiaozuoWindow -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build CODE_SIGNING_ALLOWED=NO CODE_SIGNING_REQUIRED=NO CODE_SIGN_IDENTITY=""
