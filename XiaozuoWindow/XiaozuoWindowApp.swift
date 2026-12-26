@@ -451,7 +451,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                 // too, while leaving the message list itself scrollable.
                 // Near-black page base matches the avatar video's black
                 // so the status-bar strip is not a grey slab.
-                + 'html,body{background:#17171a !important;overscroll-behavior:none !important;}'
+                + 'html,body{overscroll-behavior:none !important;}'
                 + '*{overscroll-behavior:none !important;}';
               var sels = ['[data-hatch-avatar-host] video', '[data-hatch-avatar-host] img',
                 '[data-hatch-avatar-media-static] video', '[data-hatch-avatar-media-static] img',
@@ -479,7 +479,7 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                       for (var k = 0; k < kids.length; k++) {
                         var kid = kids[k];
                         if (kid.contains(el) || kid.tagName === 'BUTTON') continue;
-                        if (kid.querySelector('video,img,button')) continue;
+                        if (kid.querySelector('video,button')) continue;
                         var t = (kid.textContent || '').replace(/\\s+/g, ' ').trim();
                         var kr = kid.getBoundingClientRect();
                         if (t.length >= 1 && t.length <= 30 && kr.height <= 80 && kr.top <= 180) {
@@ -530,28 +530,60 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                   if (btn.closest && btn.closest('[data-hatch-avatar-host],[class*="hatch-avatar"]')) continue;
                   var br = btn.getBoundingClientRect();
                   if (br.width === 0 || br.height === 0) continue;
-                  var tx = 0, ty = 0;
-                  try {
-                    var m = getComputedStyle(btn).transform;
-                    if (m && m.indexOf('matrix') === 0) {
-                      var parts = m.slice(m.indexOf('(') + 1, -1).split(',').map(Number);
-                      if (parts.length === 6) { tx = parts[4]; ty = parts[5]; }
+                  // Natural (unpinned) centre: once pinned fixed, the
+                  // desired centre is remembered on the node; a fresh
+                  // SPA node computes it from its natural position.
+                  var cx = parseFloat(btn.dataset.xzCx || '');
+                  if (!cx) {
+                    var baseX = br.left + br.width / 2;
+                    var baseY = br.top + br.height / 2;
+                    if (baseY > 180 || br.width < 20 || br.width > 90
+                        || br.height < 20 || br.height > 80) continue;
+                    if (baseX > 110 && baseX < window.innerWidth - 170) continue;
+                    if (btn.querySelector('video')) continue;
+                    if (btn.querySelector('img') && br.width > 56) continue;
+                    var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
+                    if (bt.length > 12) continue;
+                    cx = baseX > window.innerWidth / 2 ? baseX - 52 : 36;
+                    btn.dataset.xzCx = String(cx);
+                  }
+                  // The page header bar carries a backdrop blur and
+                  // scrolls with the chat list: buttons inside it
+                  // vanished / half-clipped while scrolling, under a
+                  // blurred slab. Strip backdrop blur and translucent
+                  // backgrounds from top-bar ancestors, and clear
+                  // ancestor transforms/filters that would break
+                  // position:fixed pinning.
+                  var anc = btn.parentElement;
+                  for (var a = 0; anc && a < 8; a++, anc = anc.parentElement) {
+                    var acs = getComputedStyle(anc);
+                    if (acs.backdropFilter && acs.backdropFilter !== 'none') {
+                      anc.style.backdropFilter = 'none';
+                      anc.style.webkitBackdropFilter = 'none';
                     }
-                  } catch (_) {}
-                  var baseX = br.left + br.width / 2 - tx;
-                  var baseY = br.top + br.height / 2 - ty;
-                  if (baseY > 180 || br.width < 20 || br.width > 90
-                      || br.height < 20 || br.height > 80) continue;
-                  if (baseX > 110 && baseX < window.innerWidth - 170) continue;
-                  if (btn.querySelector('video')) continue;
-                  if (btn.querySelector('img') && br.width > 56) continue;
-                  var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
-                  if (bt.length > 12) continue;
-                  var dx = baseX > window.innerWidth / 2 ? -52 : (36 - baseX);
-                  var dy = targetY - baseY;
-                  if (getComputedStyle(btn).position === 'static') btn.style.position = 'relative';
-                  btn.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
-                  btn.style.zIndex = '2147483000';
+                    var ar = anc.getBoundingClientRect();
+                    if (ar.top < 180 && ar.height < 200
+                        && ar.width > window.innerWidth * 0.8) {
+                      anc.style.background = 'transparent';
+                      anc.style.backgroundColor = 'transparent';
+                    }
+                    if (anc !== document.body && anc !== document.documentElement
+                        && acs.transform && acs.transform !== 'none'
+                        && !anc.closest('[data-hatch-avatar-host]')) {
+                      anc.style.transform = 'none';
+                    }
+                  }
+                  // Pin to the viewport row below the Dynamic Island:
+                  // fixed positioning keeps all three buttons fully
+                  // visible and clickable while the chat scrolls.
+                  btn.style.position = 'fixed';
+                  btn.style.left = Math.round(cx - br.width / 2) + 'px';
+                  btn.style.top = Math.round(targetY - br.height / 2) + 'px';
+                  btn.style.right = 'auto';
+                  btn.style.bottom = 'auto';
+                  btn.style.margin = '0';
+                  btn.style.transform = 'none';
+                  btn.style.zIndex = '2147483647';
                   btn.style.opacity = '1';
                   btn.style.visibility = 'visible';
                   btn.style.pointerEvents = 'auto';
@@ -615,13 +647,9 @@ struct IsolatedWebView: UIViewControllerRepresentable {
         wv.navigationDelegate = context.coordinator
         context.coordinator.webView = wv
         if accountIndex != nil {
-            // Actually request dark: earlier builds only painted a
-            // dark body background in CSS, which the page's white
-            // root container covered, and never set the appearance,
-            // so prefers-color-scheme stayed light. If the page
-            // still renders light, the sampled color above makes
-            // every native layer follow the page instead.
-            wv.overrideUserInterfaceStyle = .dark
+            // Appearance follows the system (light/dark); no forced
+            // style. Native layers follow the sampled page color.
+            wv.overrideUserInterfaceStyle = .unspecified
         }
         if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
         // Keyboard: web view stays full height; the page's own
@@ -642,14 +670,14 @@ struct IsolatedWebView: UIViewControllerRepresentable {
             wv.scrollView.contentOffset = .zero
         }
         WKWebView.removeInputAccessoryBar()
-        wv.isOpaque = true
-        // Near-black to match the avatar video's own black background;
-        // the avatar gradient melts into the chat background below.
-        // One base color for window / root / web container / page CSS
-        // (#17171a): keyboard rounded corners and the strip exposed
-        // under the dismiss transform show this, never black.
-        let bg: UIColor = accountIndex != nil
-            ? UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1) : .white
+        // Cold start: transparent web view over the system background
+        // (launch screen uses the same adaptive color), so no white
+        // flash in dark mode / black flash in light mode while the
+        // page loads. Once the page paints, the sampled page color
+        // recolors window/root/web layers, keeping keyboard rounded
+        // corners and the dismiss strip matched to the page.
+        wv.isOpaque = false
+        let bg: UIColor = .systemBackground
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
         wv.load(URLRequest(url: url))
@@ -1021,11 +1049,11 @@ struct DesktopView: View {
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
     @State private var avatarProgress: CGFloat = 0  // 0 big, 1 small circle
-    @State private var displayName = "小左"
+    @State private var displayName = ""
     @State private var browserMounted = false
     @State private var browserShown = false
 
-    @State private var bg = Color(red: 0.09, green: 0.09, blue: 0.10)
+    @State private var bg = Color(UIColor.systemBackground)
     private var chatBg: Color { bg }
 
     var body: some View {
@@ -1057,7 +1085,7 @@ struct DesktopView: View {
                                     .background(.ultraThinMaterial, in: Capsule())
                             }
                             Spacer()
-                            Text("浏览器").font(.subheadline.bold()).foregroundColor(.white)
+                            Text("浏览器").font(.subheadline.bold()).foregroundColor(.primary)
                             Spacer()
                             Color.clear.frame(width: 92, height: 1)
                         }
@@ -1085,13 +1113,13 @@ struct DesktopView: View {
                 avatar.setAccount(model.account)
                 for scene in UIApplication.shared.connectedScenes {
                     (scene as? UIWindowScene)?.windows.forEach {
-                        $0.backgroundColor = UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1)
-                        $0.overrideUserInterfaceStyle = .dark
+                        $0.backgroundColor = .systemBackground
+                        $0.overrideUserInterfaceStyle = .unspecified
                     }
                 }
                 setChatTopPad(big: true, duration: 0)
             }
-            .onChange(of: model.account) { _, new in displayName = new == 0 ? "小左" : ""; avatar.setAccount(new); setChatTopPad(big: avatarProgress < 0.5, duration: 0) }
+            .onChange(of: model.account) { _, new in displayName = ""; avatar.setAccount(new); setChatTopPad(big: avatarProgress < 0.5, duration: 0) }
             .task(id: model.account) { await nameLoop() }
             .onReceive(NotificationCenter.default.publisher(
                 for: Notification.Name("xzPageBg"))) { n in
@@ -1260,15 +1288,15 @@ struct DesktopView: View {
             // centered on the controls row below the Dynamic Island.
             RoundedRectangle(cornerRadius: 22)
                 .fill(Color.black)
-                .frame(width: 64, height: 52)
-                .blur(radius: 4)
+                .frame(width: 100, height: 76)
+                .blur(radius: 2)
                 .blendMode(.destinationOut)
                 .position(x: 36, y: safeTop + 26)
                 .opacity(1 - t)
             RoundedRectangle(cornerRadius: 22)
                 .fill(Color.black)
-                .frame(width: 104, height: 52)
-                .blur(radius: 4)
+                .frame(width: 170, height: 76)
+                .blur(radius: 2)
                 .blendMode(.destinationOut)
                 .position(x: w - 104, y: safeTop + 26)
                 .opacity(1 - t)
@@ -1329,7 +1357,9 @@ struct DesktopView: View {
             if let wv = ChatWebRegistry.shared.webView(model.account),
                let r = try? await wv.callAsyncJavaScript(
                     Self.nameJS, arguments: [:], in: nil, contentWorld: .page),
-               let name = r as? String, !name.isEmpty {
+               let name = r as? String {
+                // No default and no cached old name: blank until the
+                // current Muse's real name is read from the page.
                 displayName = name
             }
             try? await Task.sleep(nanoseconds: 15_000_000_000)
@@ -1356,10 +1386,10 @@ struct DesktopView: View {
         const r = el.getBoundingClientRect();
         if (r.top > 180 || r.width === 0) continue;
         let node = el;
-        for (let d = 0; node && d < 4; d++, node = node.parentElement) {
+        for (let d = 0; node && d < 6; d++, node = node.parentElement) {
           if (d === 0) continue;
           const nr = node.getBoundingClientRect();
-          if (nr.height > 140 || nr.width > 320) continue;
+          if (nr.height > 220 || nr.width > 360) continue;
           for (const kid of node.querySelectorAll(':scope > *')) {
             if (kid.contains(el) || kid.tagName === 'BUTTON') continue;
             if (kid.querySelector('video,img,button')) continue;
