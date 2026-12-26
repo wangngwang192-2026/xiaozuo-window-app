@@ -411,7 +411,14 @@ struct IsolatedWebView: UIViewControllerRepresentable {
               if (window.__xzHideTop) return; window.__xzHideTop = true;
               var css = '[data-hatch-avatar-host],[data-hatch-media-owner="avatar-layer"],'
                 + '[data-hatch-avatar-media-static],[class*="hatch-avatar"]'
-                + '{opacity:0 !important;pointer-events:none !important;}';
+                + '{opacity:0 !important;pointer-events:none !important;}'
+                // The native shell locks the outer WKWebView scroll view;
+                // stop scroll chaining / rubber-banding inside the page
+                // too, while leaving the message list itself scrollable.
+                // Near-black page base matches the avatar video's black
+                // so the status-bar strip is not a grey slab.
+                + 'html,body{background:#050506 !important;overscroll-behavior:none !important;}'
+                + '*{overscroll-behavior:none !important;}';
               var sels = ['[data-hatch-avatar-host] video', '[data-hatch-avatar-host] img',
                 '[data-hatch-avatar-media-static] video', '[data-hatch-avatar-media-static] img',
                 '[class*="hatch-avatar"] video', '[class*="hatch-avatar"] img'];
@@ -449,6 +456,46 @@ struct IsolatedWebView: UIViewControllerRepresentable {
                     }
                   }
                 }
+                // Web top controls (menu / phone / gift): align them on
+                // the row just below the Dynamic Island, level with the
+                // native ellipsis button. Right-side controls shift left
+                // 52px to leave the far-right slot to that native button.
+                // The native avatar overlay has feathered transparent
+                // windows over these slots, so the real web buttons show
+                // through and stay clickable (overlay ignores touches).
+                var safeTop = 59;
+                try {
+                  var probe = document.createElement('div');
+                  probe.style.cssText = 'position:fixed;top:0;left:0;width:0;height:0;'
+                    + 'padding-top:env(safe-area-inset-top);visibility:hidden;pointer-events:none;';
+                  document.documentElement.appendChild(probe);
+                  safeTop = parseFloat(getComputedStyle(probe).paddingTop) || 59;
+                  probe.remove();
+                } catch (_) {}
+                var targetY = safeTop + 26;
+                var controls = document.querySelectorAll('button,[role="button"],a');
+                for (var c = 0; c < controls.length; c++) {
+                  var btn = controls[c];
+                  if (!btn.dataset.xzTopBase) {
+                    var br = btn.getBoundingClientRect();
+                    if (br.width === 0 || br.height === 0) continue;
+                    btn.dataset.xzTopBase = [br.left + br.width / 2, br.top + br.height / 2,
+                                             br.width, br.height].join(',');
+                  }
+                  var base = btn.dataset.xzTopBase.split(',').map(Number);
+                  if (base[1] > 180 || base[2] < 24 || base[2] > 84
+                      || base[3] < 24 || base[3] > 72) continue;
+                  if (btn.querySelector('video,img')) continue;
+                  var bt = (btn.textContent || '').replace(/\\s+/g, '').trim();
+                  if (bt.length > 2) continue;
+                  var dx = base[0] > window.innerWidth / 2 ? -52 : 0;
+                  var dy = targetY - base[1];
+                  btn.style.transform = 'translate(' + dx + 'px,' + dy + 'px)';
+                  btn.style.zIndex = '2147483000';
+                  btn.style.opacity = '1';
+                  btn.style.visibility = 'visible';
+                  btn.style.pointerEvents = 'auto';
+                }
               } catch (_) {} };
               apply();
               setInterval(apply, 2000);
@@ -465,15 +512,27 @@ struct IsolatedWebView: UIViewControllerRepresentable {
         // height constraint follows the keyboard. SwiftUI outer layer
         // ignoresSafeArea(.keyboard).
         wv.scrollView.contentInsetAdjustmentBehavior = .never
+        if accountIndex != nil {
+            // Chat shell: the page must never drag as a whole (the
+            // bottom icon row slid above the composer). Outer scroll
+            // view locked at zero; the message list scrolls inside
+            // the page. Browser window keeps normal scrolling.
+            wv.scrollView.isScrollEnabled = false
+            wv.scrollView.bounces = false
+            wv.scrollView.alwaysBounceVertical = false
+            wv.scrollView.alwaysBounceHorizontal = false
+            wv.scrollView.contentOffset = .zero
+        }
         WKWebView.removeInputAccessoryBar()
         wv.isOpaque = true
-        // Chat page is dark; a white webview bg flashed at the edges.
+        // Near-black to match the avatar video's own black background;
+        // the avatar gradient melts into the chat background below.
         let bg: UIColor = accountIndex != nil
-            ? UIColor(red: 0.09, green: 0.09, blue: 0.10, alpha: 1) : .white
+            ? UIColor(red: 0.02, green: 0.02, blue: 0.025, alpha: 1) : .white
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
         wv.load(URLRequest(url: url))
-        return WebViewController(webView: wv)
+        return WebViewController(webView: wv, lockOuterScroll: accountIndex != nil)
     }
     func updateUIViewController(_ vc: WebViewController, context: Context) {}
 }
@@ -489,6 +548,8 @@ struct IsolatedWebView: UIViewControllerRepresentable {
 // transform back to identity with the keyboard's own duration/curve.
 final class WebViewController: UIViewController {
     private let webView: WKWebView
+    private let lockOuterScroll: Bool
+    private var scrollLockObs: NSKeyValueObservation?
     private var dismissAnimator: UIViewPropertyAnimator?
     private var dismissToken = 0
     private var offsetObs: NSKeyValueObservation?
@@ -506,7 +567,11 @@ final class WebViewController: UIViewController {
     private var baselineObs: NSKeyValueObservation?
     private var showPinObs: NSKeyValueObservation?
     private var keyboardVisible = false
-    init(webView: WKWebView) { self.webView = webView; super.init(nibName: nil, bundle: nil) }
+    init(webView: WKWebView, lockOuterScroll: Bool = false) {
+        self.webView = webView
+        self.lockOuterScroll = lockOuterScroll
+        super.init(nibName: nil, bundle: nil)
+    }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidLoad() {
         super.viewDidLoad()
@@ -520,6 +585,21 @@ final class WebViewController: UIViewController {
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+        if lockOuterScroll {
+            // Pin the outer offset at zero for good: user drags, WebKit
+            // focus pans and keyboard transitions can never leave the
+            // page (and its bottom icon row) displaced. Registered
+            // before the baseline observer so the baseline stays zero.
+            let sv = webView.scrollView
+            sv.isScrollEnabled = false
+            sv.bounces = false
+            sv.alwaysBounceVertical = false
+            sv.alwaysBounceHorizontal = false
+            sv.contentOffset = .zero
+            scrollLockObs = sv.observe(\.contentOffset, options: [.new]) { sv, _ in
+                if sv.contentOffset != .zero { sv.contentOffset = .zero }
+            }
+        }
         baselineObs = webView.scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
             guard let self, !self.keyboardVisible, self.showPinObs == nil else { return }
             self.baselineOffset = sv.contentOffset
@@ -794,8 +874,10 @@ struct ShareSheet: UIViewControllerRepresentable {
 // background; it never intercepts touches. Keyboard up: avatar shrinks
 // to a small circle at the top, animated with the keyboard's own
 // duration/curve from the notification. Account / browser / update /
-// diagnostics live in one frosted menu button below the web page's own
-// top-right buttons so nothing of the page's is covered.
+// diagnostics live in one frosted menu button on the same row as the
+// web page's own top controls (menu / phone / gift), just below the
+// Dynamic Island; the avatar overlay has transparent windows over the
+// web controls so they show through and stay clickable.
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
@@ -805,7 +887,7 @@ struct DesktopView: View {
     @State private var browserMounted = false
     @State private var browserShown = false
 
-    private let bg = Color(red: 0.05, green: 0.05, blue: 0.06)
+    private let bg = Color(red: 0.02, green: 0.02, blue: 0.025)
     private let chatBg = Color(red: 0.09, green: 0.09, blue: 0.10)
 
     var body: some View {
@@ -848,15 +930,17 @@ struct DesktopView: View {
                     .allowsHitTesting(browserShown)
                 }
 
-                // One frosted menu button, below the page's own
-                // top-right buttons (phone / gift) so it covers nothing.
+                // One frosted menu button on the web controls' row,
+                // just below the Dynamic Island (safe-area top + 6,
+                // center +26 — the injected script aligns the web
+                // menu / phone / gift buttons to the same center).
                 if !browserShown {
                     HStack {
                         Spacer()
                         menuButton
                     }
                     .padding(.trailing, 12)
-                    .padding(.top, 58)
+                    .padding(.top, 6)
                 }
             }
             .onAppear { avatar.setAccount(model.account) }
@@ -894,34 +978,48 @@ struct DesktopView: View {
         }
     }
 
-    // Big avatar over the top ~40% (person complete, head never cropped:
-    // aspect-fit), gradient melting into the chat background, name at
-    // its bottom. Keyboard up: small circle at the top instead.
+    // Big avatar from the very top of the screen, full width, ~40%
+    // tall. The square video/poster is laid out at full width and
+    // top-aligned (only its bottom is clipped by the 40% frame, the
+    // head is never cropped), over a pure-black -> chat-background
+    // gradient. All four edges fade out through a gradient mask
+    // (top ~60, sides ~30, bottom ~100) so no rectangle boundary or
+    // grey side seams remain. Feathered transparent windows in the
+    // mask reveal the web page's own top controls (menu left,
+    // phone/gift right, shifted left by the injected script) on the
+    // row below the Dynamic Island; the overlay never intercepts
+    // touches, so those buttons stay clickable. Keyboard up: small
+    // circle at the top instead, no mask fades or windows.
     @ViewBuilder
     private func avatarOverlay(geo: GeometryProxy) -> some View {
         let bigH = (geo.size.height + geo.safeAreaInsets.top + geo.safeAreaInsets.bottom) * 0.40
         let w: CGFloat = keyboardUp ? 56 : geo.size.width
         let h: CGFloat = keyboardUp ? 56 : bigH
         ZStack(alignment: .bottom) {
-            bg.frame(width: w, height: h)
-            ZStack {
-                if let poster = avatar.poster {
-                    Image(uiImage: poster)
-                        .resizable()
-                        .aspectRatio(contentMode: keyboardUp ? .fill : .fit)
+            ZStack(alignment: .top) {
+                LinearGradient(
+                    stops: [.init(color: .black, location: 0),
+                            .init(color: .black, location: 0.55),
+                            .init(color: chatBg, location: 1)],
+                    startPoint: .top, endPoint: .bottom)
+                    .frame(width: w, height: h)
+                ZStack {
+                    if let poster = avatar.poster {
+                        Image(uiImage: poster)
+                            .resizable()
+                            .aspectRatio(contentMode: keyboardUp ? .fill : .fit)
+                    }
+                    if avatar.hasVideo && avatar.videoReady {
+                        AvatarVideoView(player: avatar.player,
+                                        gravity: keyboardUp ? .resizeAspectFill : .resizeAspect)
+                    }
                 }
-                if avatar.hasVideo && avatar.videoReady {
-                    AvatarVideoView(player: avatar.player,
-                                    gravity: keyboardUp ? .resizeAspectFill : .resizeAspect)
-                }
+                .frame(width: w, height: w)
+                .clipped()
             }
-            .frame(width: w, height: h)
+            .frame(width: w, height: h, alignment: .top)
             .clipped()
-            // Gradient into the chat background (expanded state only).
-            LinearGradient(colors: [.clear, chatBg],
-                           startPoint: .center, endPoint: .bottom)
-                .frame(width: w, height: h)
-                .opacity(keyboardUp ? 0 : 1)
+            .mask(avatarMask(w: w, h: h, safeTop: geo.safeAreaInsets.top))
             Text(displayName)
                 .font(.headline)
                 .foregroundColor(.white)
@@ -932,7 +1030,54 @@ struct DesktopView: View {
         .frame(width: w, height: h)
         .clipShape(RoundedRectangle(cornerRadius: keyboardUp ? 28 : 0))
         .padding(.top, keyboardUp ? 2 : 0)
+        // Expanded: start at the physical top edge (no status-bar
+        // strip). Small circle: stay inside the safe area.
+        .offset(y: keyboardUp ? 0 : -geo.safeAreaInsets.top)
         .allowsHitTesting(false)
+    }
+
+    // Four-edge gradient fade multiplied together, with destination-out
+    // windows over the web top controls. Locations are fractions of
+    // the overlay size so the keyboard shrink animates smoothly; the
+    // small-circle state collapses every fade to zero.
+    @ViewBuilder
+    private func avatarMask(w: CGFloat, h: CGFloat, safeTop: CGFloat) -> some View {
+        let topFade: CGFloat = keyboardUp ? 0 : 60
+        let sideFade: CGFloat = keyboardUp ? 0 : 30
+        let bottomFade: CGFloat = keyboardUp ? 0 : 100
+        ZStack {
+            Rectangle()
+                .fill(LinearGradient(
+                    stops: [.init(color: .clear, location: 0),
+                            .init(color: .black, location: min(topFade / max(h, 1), 0.45)),
+                            .init(color: .black, location: max(1 - bottomFade / max(h, 1), 0.55)),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .top, endPoint: .bottom))
+                .mask(Rectangle().fill(LinearGradient(
+                    stops: [.init(color: .clear, location: 0),
+                            .init(color: .black, location: min(sideFade / max(w, 1), 0.45)),
+                            .init(color: .black, location: max(1 - sideFade / max(w, 1), 0.55)),
+                            .init(color: .clear, location: 1)],
+                    startPoint: .leading, endPoint: .trailing)))
+            // Transparent windows for the web menu (left) and
+            // phone/gift (right, shifted left of the native ellipsis).
+            RoundedRectangle(cornerRadius: 22)
+                .fill(Color.black)
+                .frame(width: 56, height: 44)
+                .blur(radius: 8)
+                .blendMode(.destinationOut)
+                .position(x: 36, y: safeTop + 26)
+                .opacity(keyboardUp ? 0 : 1)
+            RoundedRectangle(cornerRadius: 22)
+                .fill(Color.black)
+                .frame(width: 92, height: 44)
+                .blur(radius: 8)
+                .blendMode(.destinationOut)
+                .position(x: w - 102, y: safeTop + 26)
+                .opacity(keyboardUp ? 0 : 1)
+        }
+        .frame(width: w, height: h)
+        .compositingGroup()
     }
 
     private var menuButton: some View {
