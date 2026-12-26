@@ -413,7 +413,7 @@ final class PlayerUIView: UIView {
 }
 
 // MARK: - Web view with isolated data store per account
-struct IsolatedWebView: UIViewRepresentable {
+struct IsolatedWebView: UIViewControllerRepresentable {
     let url: URL
     let storeID: UUID?
     var accountIndex: Int? = nil
@@ -425,7 +425,7 @@ struct IsolatedWebView: UIViewRepresentable {
             if let a = accountIndex { ChatWebRegistry.shared.onPageLoaded?(a) }
         }
     }
-    func makeUIView(context: Context) -> WKWebView {
+    func makeUIViewController(context: Context) -> WebViewController {
         let cfg = WKWebViewConfiguration()
         if let id = storeID { cfg.websiteDataStore = WKWebsiteDataStore(forIdentifier: id) }
         cfg.allowsInlineMediaPlayback = true
@@ -461,10 +461,10 @@ struct IsolatedWebView: UIViewRepresentable {
         let wv = WKWebView(frame: .zero, configuration: cfg)
         wv.navigationDelegate = context.coordinator
         if let a = accountIndex { ChatWebRegistry.shared.register(a, wv) }
-        // UIKit inset adjustment on top caused a second snap on dismissal.
-        // The page's own visual-viewport keyboard lift is left alone; the
-        // window rigidly layout-moves up with the keyboard (see
-        // KeyboardObserver) so WebKit tracks the frame every frame.
+        // Single keyboard avoidance: WebViewController pins the web view
+        // bottom to keyboardLayoutGuide.topAnchor (system-synced open AND
+        // dismiss animation). No offset / manual resize / JS injection
+        // stacked on top; SwiftUI outer layer ignoresSafeArea(.keyboard).
         wv.scrollView.contentInsetAdjustmentBehavior = .never
         WKWebView.removeInputAccessoryBar()
         wv.isOpaque = true
@@ -474,9 +474,31 @@ struct IsolatedWebView: UIViewRepresentable {
         wv.backgroundColor = bg
         wv.scrollView.backgroundColor = bg
         wv.load(URLRequest(url: url))
-        return wv
+        return WebViewController(webView: wv)
     }
-    func updateUIView(_ wv: WKWebView, context: Context) {}
+    func updateUIViewController(_ vc: WebViewController, context: Context) {}
+}
+
+// Hosts the WKWebView; bottom edge follows the system keyboard layout
+// guide so dismiss animates with the keyboard instead of dropping.
+final class WebViewController: UIViewController {
+    private let webView: WKWebView
+    init(webView: WKWebView) { self.webView = webView; super.init(nibName: nil, bundle: nil) }
+    required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
+    override func viewDidLoad() {
+        super.viewDidLoad()
+        view.backgroundColor = webView.backgroundColor
+        webView.translatesAutoresizingMaskIntoConstraints = false
+        view.addSubview(webView)
+        view.keyboardLayoutGuide.usesBottomSafeArea = false
+        NSLayoutConstraint.activate([
+            webView.topAnchor.constraint(equalTo: view.topAnchor),
+            webView.leadingAnchor.constraint(equalTo: view.leadingAnchor),
+            webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
+            webView.bottomAnchor.constraint(equalTo: view.keyboardLayoutGuide.topAnchor),
+            webView.bottomAnchor.constraint(lessThanOrEqualTo: view.bottomAnchor),
+        ])
+    }
 }
 
 // Remove the ^ v ✓ form-accessory bar above the keyboard. It belongs to
@@ -615,81 +637,12 @@ struct ShareSheet: UIViewControllerRepresentable {
     func updateUIViewController(_ vc: UIActivityViewController, context: Context) {}
 }
 
-// MARK: - Keyboard: rigid push-up, like the beginning, minus the rebound.
-// History: safe-area shrink hitched at dismiss end; whole-desktop
-// transform offset (0.4.5) left a blank gap then rebounded; viewport
-// lock (0.4.6) stacked both lifts; per-frame webview resize (0.4.7)
-// flickered/ghosted; frozen webview + growing outer frame (0.4.8/0.4.9)
-// killed the rebound but revealed a strip above the frozen content --
-// filled with systemBackground, pure black in dark mode against the
-// dark page: the big black bar + stretched look the owner rejected.
-//
-// Now: the window moves up RIGIDLY (frame + content together, size
-// frozen, no revealed strip, no deformation) by kbLift with the
-// keyboard's own duration + curve, avatar shrinks to make room. The
-// move is done with layout position, NOT a transform offset: the
-// WKWebView's frame origin really changes every animation frame, so
-// WebKit recomputes its visual-viewport keyboard lift continuously
-// and the composer stays glued to the keyboard instead of gapping
-// then snapping back (the 0.4.5 transform never changed the frame,
-// so compensation only landed at animation end). Window height never
-// shrinks; dismiss is the exact mirror (normalized progress, 0.4.9).
-final class KeyboardObserver: ObservableObject {
-    // 0...1, normalized by the actual keyboard height. The old code
-    // animated raw overlap and derived progress as min(1, overlap/320):
-    // opening looked fine (progress rises immediately), but on dismiss
-    // overlap falls from ~340 to 320 with progress pinned at 1, then the
-    // whole drop happens in the last sliver — a hard snap back with no
-    // visible slide-down (0.4.8 owner report). Animating normalized
-    // progress makes dismiss the exact mirror of opening.
-    @Published var progress: CGFloat = 0
-    @Published var height: CGFloat = 320
-    private var lastTarget: CGFloat = 0
-    private var kbHeight: CGFloat = 320
-    init() {
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(onKeyboardFrame(_:)),
-            name: UIResponder.keyboardWillChangeFrameNotification, object: nil)
-        // Backup: some dismiss paths (third-party keyboards, accessory
-        // done) report hide more reliably than a frame change to zero.
-        NotificationCenter.default.addObserver(
-            self, selector: #selector(onKeyboardHide(_:)),
-            name: UIResponder.keyboardWillHideNotification, object: nil)
-    }
-    @objc private func onKeyboardFrame(_ note: Notification) {
-        guard let end = (note.userInfo?[UIResponder.keyboardFrameEndUserInfoKey] as? NSValue)?.cgRectValue
-        else { return }
-        let target = max(0, UIScreen.main.bounds.height - end.origin.y)
-        apply(target: target, note: note)
-    }
-    @objc private func onKeyboardHide(_ note: Notification) {
-        apply(target: 0, note: note)
-    }
-    private func apply(target: CGFloat, note: Notification) {
-        guard abs(target - lastTarget) > 0.5 else { return }
-        lastTarget = target
-        if target > 1 { kbHeight = target; height = target }
-        var duration = (note.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
-        if duration <= 0 { duration = 0.25 }
-        // System keyboard curve (raw value 7) ≈ cubic-bezier(0.38, 0.7, 0.125, 1.0)
-        withAnimation(.timingCurve(0.38, 0.7, 0.125, 1.0, duration: duration)) {
-            progress = target > 1 ? min(1, target / kbHeight) : 0
-        }
-    }
-}
-
 // MARK: - Desktop
 struct DesktopView: View {
     @StateObject var model = DesktopModel()
     @StateObject var avatar = AvatarPlayer()
     @StateObject var updater = Updater()
-    @StateObject var kb = KeyboardObserver()
 
-    // 0...1 keyboard progress; lift caps at 64pt so the rising window top
-    // (default top reserve 228 -> 164) stops right below the shrunken
-    // avatar (112 + buttons), clear of the Dynamic Island.
-    var kbProgress: CGFloat { 0 } // isolation test: keyboard lift disabled
-    var kbLift: CGFloat { 0 }
     var avatarSize: CGFloat { 168 }
 
     var body: some View {
@@ -732,7 +685,7 @@ struct DesktopView: View {
                 // WKWebViews (and login sessions / loaded pages) survive;
                 // reopening is instant instead of a full reload.
                 ForEach(model.windows) { win in
-                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size, kbLift: win.kind == .chat ? kbLift : 0)
+                    WindowView(win: win, model: model, avatar: avatar, screen: geo.size)
                         .zIndex(win.z)
                         .opacity(win.open && !win.minimized ? 1 : 0)
                         .allowsHitTesting(win.open && !win.minimized)
@@ -743,8 +696,8 @@ struct DesktopView: View {
             .onAppear { model.layoutDefault(geo.size); avatar.setAccount(model.account) }
             .onChange(of: model.account) { _, new in avatar.setAccount(new) }
         }
-        // Safe area never resizes for the keyboard (no second layout pass);
-        // kbLift-derived geometry above does all the moving.
+        // Only keyboard avoidance is WebViewController's
+        // keyboardLayoutGuide constraint; SwiftUI safe area stays put.
         .ignoresSafeArea(.keyboard)
         .alert("检查更新", isPresented: Binding(
             get: { updater.status != nil },
@@ -826,16 +779,8 @@ struct WindowView: View {
     @ObservedObject var model: DesktopModel
     @ObservedObject var avatar: AvatarPlayer
     let screen: CGSize
-    var kbLift: CGFloat = 0
-    // Frozen-content geometry (0.4.8/0.4.9, owner-confirmed smooth open):
-    // outer frame top rises kbLift and grows kbLift, bottom edge invariant;
-    // content fixed size, offset down kbLift inside, so the WKWebView screen
-    // rect NEVER moves or resizes during the animation. Only the page's own
-    // visual-viewport lift moves the composer -- one layer moves, no double
-    // adjustment, no per-frame reflow flicker. Revealed strip is filled with
-    // the page's dark background color, not systemBackground black.
-    var dispSize: CGSize { CGSize(width: effSize.width, height: effSize.height + kbLift) }
-    var dispOffset: CGSize { CGSize(width: effOffset.width, height: effOffset.height - kbLift / 2) }
+    var dispSize: CGSize { effSize }
+    var dispOffset: CGSize { effOffset }
     @State var dragTranslation = CGSize.zero
     @State var resizeTranslation = CGSize.zero
     @State var dragging = false
@@ -869,9 +814,8 @@ struct WindowView: View {
                 }
                 .equatable()
                 .frame(width: effSize.width, height: max(120, effSize.height - 42))
-                .offset(y: kbLift)
             }
-            .frame(width: effSize.width, height: max(120, effSize.height - 42) + kbLift)
+            .frame(width: effSize.width, height: max(120, effSize.height - 42))
             .clipped()
         }
         .frame(width: dispSize.width, height: dispSize.height)
