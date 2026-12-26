@@ -496,6 +496,18 @@ final class WebViewController: UIViewController {
     private var offsetObs: NSKeyValueObservation?
     private var pinnedOffset: CGPoint?
     private var snapshot: UIView?
+    // Cold-start first keyboard: WebKit scrolls the focused composer
+    // into view by panning scrollView.contentOffset, stacking on the
+    // page's own visualViewport lift -> content pushed far up, composer
+    // mid-screen; after dismiss the stale pan leaves a blank area until
+    // it resets. Later shows don't pan (caret already in the visual
+    // viewport). Track the hidden-keyboard baseline offset and pin to
+    // it only during the first show; opening animation untouched after.
+    private var showCount = 0
+    private var baselineOffset: CGPoint = .zero
+    private var baselineObs: NSKeyValueObservation?
+    private var showPinObs: NSKeyValueObservation?
+    private var keyboardVisible = false
     init(webView: WKWebView) { self.webView = webView; super.init(nibName: nil, bundle: nil) }
     required init?(coder: NSCoder) { fatalError("init(coder:) has not been implemented") }
     override func viewDidLoad() {
@@ -510,6 +522,10 @@ final class WebViewController: UIViewController {
             webView.trailingAnchor.constraint(equalTo: view.trailingAnchor),
             webView.bottomAnchor.constraint(equalTo: view.bottomAnchor),
         ])
+        baselineObs = webView.scrollView.observe(\.contentOffset, options: [.new]) { [weak self] sv, _ in
+            guard let self, !self.keyboardVisible, self.showPinObs == nil else { return }
+            self.baselineOffset = sv.contentOffset
+        }
         let nc = NotificationCenter.default
         nc.addObserver(self, selector: #selector(keyboardWillShow(_:)),
                        name: UIResponder.keyboardWillShowNotification, object: nil)
@@ -524,11 +540,13 @@ final class WebViewController: UIViewController {
     }
     private func logState(_ tag: String) {
         let off = webView.scrollView.contentOffset
+        let f = webView.frame
         webView.evaluateJavaScript(
             "JSON.stringify({h: visualViewport.height, ot: visualViewport.offsetTop})"
         ) { r, _ in
-            NSLog("[kb] %@ contentOffset=(%.1f,%.1f) visualViewport=%@",
-                  tag, off.x, off.y, String(describing: r))
+            NSLog("[kb] %@ frame=(%.1f,%.1f,%.1f,%.1f) contentOffset=(%.1f,%.1f) visualViewport=%@",
+                  tag, f.origin.x, f.origin.y, f.width, f.height,
+                  off.x, off.y, String(describing: r))
         }
     }
     @objc private func keyboardWillShow(_ n: Notification) {
@@ -540,8 +558,32 @@ final class WebViewController: UIViewController {
         offsetObs = nil; pinnedOffset = nil
         snapshot?.removeFromSuperview(); snapshot = nil
         webView.transform = .identity
+        guard containsFirstResponder(webView) else { return }
+        showCount += 1
+        keyboardVisible = true
+        let count = showCount
+        logState("willShow#\(count)")
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.4) { [weak self] in
+            self?.logState("willShow#\(count)+400ms")
+        }
+        // First show only: pin contentOffset to the pre-keyboard baseline
+        // so WebKit's focus pan can't stack on the page lift. Released
+        // after the keyboard animation settles; later shows untouched.
+        if count == 1 {
+            let pin = baselineOffset
+            webView.scrollView.contentOffset = pin
+            showPinObs = webView.scrollView.observe(\.contentOffset, options: [.new]) { sv, _ in
+                if sv.contentOffset != pin { sv.contentOffset = pin }
+            }
+            let duration = (n.userInfo?[UIResponder.keyboardAnimationDurationUserInfoKey] as? NSNumber)?.doubleValue ?? 0.25
+            DispatchQueue.main.asyncAfter(deadline: .now() + duration + 0.35) { [weak self] in
+                self?.showPinObs = nil
+                self?.logState("willShow#1 pinReleased")
+            }
+        }
     }
     @objc private func keyboardWillHide(_ n: Notification) {
+        keyboardVisible = false
         guard view.window != nil, containsFirstResponder(webView),
               let frame = (n.userInfo?[UIResponder.keyboardFrameBeginUserInfoKey] as? NSValue)?.cgRectValue
         else { return }
